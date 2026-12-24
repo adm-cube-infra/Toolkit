@@ -1,0 +1,29 @@
+version: 1
+kind: management
+instance: INSTANCE_UUID
+tls:
+  certificate: /etc/cube/tls/fullchain.pem
+  private_key: /etc/cube/tls/privkey.pem
+site:
+  management_ip: 192.0.2.10
+  internal_domain: internal.example.org
+  external_domain: external.example.org
+  host_suffix: ""
+  transport: dns
+portal:
+  enrollment_network: 192.0.2.0/24
+  recovery_user: root
+  admin_email: admin@example.org
+smtp:
+  # 仅隔离测试可用 mode: sink，host: 127.0.0.1，port: 10259，user 和 password_file 留空。
+  mode: starttls
+  host: smtp.example.org
+  port: 587
+  sender: cube@example.org
+  user: ""
+  password_file: ""
+# 留空在线下载。离线目录须包含 cloudflared-linux-amd64 和 cloudflared-linux-arm64。
+client_cache: ""
+bmc:
+  enabled: false
+  port: 1812

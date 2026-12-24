@@ -1,0 +1,4 @@
+ghcr.io/adm-cube-infra/cube-ai:v0.1.0-rc.1@sha256:eec9ee95e2149563453e4bcf907fa1d682f230bdd33f230ac139e9f2abe64202 3fa4f55f43afb23ede12b0b3e5a1ab4feb539074
+ghcr.io/adm-cube-infra/cube-usage:v0.1.0-rc.1@sha256:537f545ad1f7cdc0b730124b0a4d6eb27bc95f27af974f520f485fb9f1ba0b16 dd3a391f408a689c7ed5e52b6a061ca79a7b7ddd
+ghcr.io/adm-cube-infra/cube-ayakaleaf:v0.1.0-rc.1@sha256:cfd13b9c9699bc4761f96c7ce2f5621578828c018bb63fd6b5cf6a4f98b343e4 b0708148d63954e6e8154717479521862a03fe09
+ghcr.io/adm-cube-infra/cube-git-bridge:v0.1.0-rc.1@sha256:98af4ef314018ce3355773d615c6fadce9ea8b9aad3373e6a339c786568bf19c b0708148d63954e6e8154717479521862a03fe09

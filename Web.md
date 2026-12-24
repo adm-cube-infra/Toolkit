@@ -1,0 +1,69 @@
+# Web 业务机部署与维护
+
+适用于 Debian 13 的 AMD64、ARM64 主机。AI、Usage、Ayakaleaf 分别使用配置中的 `ai`、`usage`、`overleaf`。本页供负责目标机和门户的管理员使用。
+
+## 安装前
+
+AI 和 Ayakaleaf 使用 GHCR 时，仍需在本机构建小型账号关联服务。构建容器需要能访问 Debian 软件源。网络较慢时，可在运行命令前用 `export CUBE_DEBIAN_MIRROR=mirrors.tuna.tsinghua.edu.cn` 指定可访问的 Debian 镜像站主机名。应同时提供 /debian 和 /debian-security。该设置只在构建关联服务时生效。
+
+1. 准备独立内网域名，每个实例一个。目标机、管理端和使用者都要能解析该域名，目标机应解析到本机唯一的内网 IPv4。管理端看到的目标机源地址应与该地址相同。目标机须能访问门户、管理域名、Cube ID，管理端须能通过 HTTPS 和 SSH 访问业务机。Usage 采集还要求计算节点能通过 SSH 连接业务机。使用防火墙限定来源。
+2. 准备匹配站点域名的完整 HTTPS 证书链和私钥，默认位于 `/etc/cube/tls/fullchain.pem`、`/etc/cube/tls/privkey.pem`。私钥只允许管理员读取。多个站点可以共用同一份覆盖相应域名的证书。配置中的 `ca` 用于校验管理端，与站点私钥分开保存。宿主机保留 SSH Ed25519 主机密钥，允许管理端使用限定命令的 root 公钥登录。
+3. 预留系统盘空间，核对 `findmnt -T /var/lib`、`df -h /var/lib`。业务数据在 `/var/lib/cube/<实例 UUID>/`，冷备份在本实例 Toolkit 的 `backups/`。另留 Docker 镜像和源码空间。Ayakaleaf 需要支持 MongoDB 8 的 CPU，首次启动包含 MongoDB 单节点副本集初始化。
+4. 用 root 安装基础命令。准备好 Debian、GitHub、GHCR、Docker Hub 访问条件。Docker 守护进程的代理单独配置。若已安装 Docker，确认能用 Compose v2。接收服务和采集转发账号从 50000–59999 分配可用 UID、GID，请核对与本地目录服务的编号规划。Toolkit 按需安装缺失的系统依赖，启用 Docker、Nginx 和 SSH。
+
+```sh
+apt-get update
+apt-get install -y git ca-certificates python3 python3-yaml openssl openssh-server
+umask 077
+git clone https://github.com/adm-cube-infra/Toolkit.git /opt/cube-usage-a
+cd /opt/cube-usage-a
+```
+
+默认从 `versions.lock` 读取源码版本。预置离线源码时，把已核验的 Portal 放在 `runtime/src/Portal`，Usage 实例另需 `runtime/src/Usage`，无 Git 元数据的源码还需管理员在确认版本后创建空文件 `runtime/offline`。离线源码不会自动准备镜像或依赖。业务机固定内网地址和首次登记的管理地址，地址迁移、改域名和手工部署旧库迁入需要单独核对，Toolkit 不接管已存在的部署。
+
+## 接入和验收
+
+在门户以超级管理员登记应用，选择接入配置下载 YAML，按凭据通过受保护渠道复制到对应 Toolkit 根目录，文件名为 `config.yaml`。同机第二个实例使用另一份克隆和另一份配置。若 SSH 端口不是 22，在顶层填写整数 `ssh_port`，证书位置通过 `tls.certificate`、`tls.private_key` 指定。核对下载来源和门户地址，避免把令牌交给错误的服务器。
+
+```sh
+chmod 600 config.yaml
+bin/check
+bin/up
+bin/status
+```
+
+`bin/prepare` 可单独准备依赖和镜像。门户令牌有效期有限，可在准备后重新下载。接入串行处理，完成当前实例并在门户确认启用后再接入下一实例。健康回执成功后本地配置删除一次性令牌，保留部署记录和接入凭据。已领取配置后中途失败，可先查 `bin/up` 输出、Docker 和 systemd 日志，排除原因再执行 `bin/up`。已过期或丢失领取回包时，在门户取消原申请、重新签发同一实例的配置。取消不会清理目标机。
+
+- AI 使用独立 SQLite。初次安装期间限制站点仅管理员可访问，打开 `/setup` 设置独立恢复管理员和强密码，检查站点地址、Cube ID 和公开注册设置。在门户启用并授权后验证 `/sign-in?via=cube`，另用无权限账号检查拒绝访问。
+- Usage 使用独立 MySQL。首次初始化生成本地恢复口令，保存在 `/var/lib/cube/<实例 UUID>/app/recovery`。限制该文件权限，交接到密码保管系统。核对报表来源、用户权限、采集最近时间和实时数据。
+- Ayakaleaf 同时部署 Web、Git Bridge、MongoDB、Redis。先限制管理员来源，完成首位管理员配置。授权后用 `/oidc/login` 登录，创建并保存项目，生成 Git Token 并用 `git ls-remote` 验证。沙箱 TeX Live 镜像、外网 Tunnel 和 Access 另行部署。
+
+## 增减 Usage 采集源
+
+1. 在门户完成 Compute 登记、启用，再把计算节点加入该 Usage 实例的来源范围。选择全部节点时，新增 Compute 后也要手动同步。
+2. 在对应 Usage 实例目录执行 `bin/up`。Toolkit 按门户清单核对每个节点的 UUID，配置独立 SSH 转发账号和数据库凭据。移出范围时关闭相应转发和采集写入，历史数据保留。范围或节点凭据在执行中变化时重新执行此步。
+3. 在受影响计算节点的 Compute Toolkit 目录执行 `bin/collect`，核对服务状态。计算节点连接同机多套 Usage 时，各套使用独立 SSH 转发和本地采集状态。移除 Usage 后也应在计算节点重新执行 `bin/collect`。
+4. 在对应站点检查监控时间及下一批历史数据。仅有登录页面或进程在线不能证明数据已入库。无 GPU 或采集失败时，未知利用率应保留为空。
+
+## 维护、备份和回滚
+
+| 命令 | 作用 |
+| --- | --- |
+| `bin/status`、`bin/logs` | 查看本项目服务、站点接收程序状态及近期日志 |
+| `bin/stop`、`bin/start`、`bin/restart` | 停止或启动已登记的容器和接收程序。停止期间保留 Nginx 站点，入口可能返回 502 |
+| `bin/backup` | 运行中的实例先停服，归档业务数据、密钥、配置和归属记录，再启动。安排停写窗口，把备份加密转存至独立位置 |
+| `bin/upgrade` | 更新本实例 Toolkit 和镜像锁后执行。先冷备，保留上次镜像引用，再启动新版本 |
+| `bin/rollback` | 切回上次镜像并检查服务，Ayakaleaf 和 Git Bridge 成组切换。保留旧镜像缓存和相关源码，事先确认数据库结构向下兼容 |
+| `bin/build` | 用锁定源码在本机构建并部署。需要 Buildx 和相应依赖源，Ayakaleaf 还需 Node.js 24、Corepack、Java 21 和 Maven。此后希望继续本地构建时在配置顶层指定 `build: true` |
+
+默认应用镜像按 `images.lock` 中的 GHCR 索引摘要选择本机架构。绑定服务从 Portal 源码构建。数据库镜像由部署配置单独指定。不要在升级期间轮换凭据、改变采集范围或手动修改生成的 Compose 文件。镜像回滚不会还原数据库、旧版部署程序或业务写入。冷备归档含敏感信息，恢复到新目录或新机器时原文件系统标识和主机密钥可能已变，需离线核对数据与 IAM 身份。不可用旧状态覆盖另一个实例，也不要通过手改所有权记录绕过核验。
+
+## 移除、保留数据恢复和清除
+
+先在门户停用目标实例并等待策略生效，在对应目录执行 `bin/remove`。工具核对实例、实际容器挂载、专属网络和系统资源，清理本实例服务并向门户回执。主机共享软件、镜像、证书及其他实例保留。若故障中断，确认故障原因后重试。机器损坏时可在门户强制解除，原机上的容器和数据仍需单独处理。
+
+要在原机恢复，保留完整 Toolkit 目录、`runtime/state.json`、原业务目录和 SSH 主机密钥。在门户对**同一实例 UUID** 重新签发配置，替换原 `config.yaml`，核对证书与 SSH 端口，执行 `bin/up`，收到健康回执后重新确认启用。Usage 还需在计算节点重新同步采集。验证原项目、账号和历史报表，再确认同机其他实例正常。
+
+永久删除前先验证备份和实际路径。仅在已正常移除的目标目录执行 `bin/purge`，核对显示的目录，依次输入 `DELETE` 和完整实例 UUID。清除会删除该实例数据、凭据、配置和运行状态，保留冷备份。路径、容器、挂载或密钥不符时停止处理，先查明归属。
+
+Usage 移除采集账号时先撤销该账号的授权密钥，再等待专属 SSH 连接和系统会话释放账号，最多等待 60 秒。若仍有进程占用，工具会停止清理。核对账号、目录和进程后，回到原目录重试 bin/remove。不要强制删除用户或批量结束同 UID 进程。

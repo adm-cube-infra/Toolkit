@@ -67,3 +67,20 @@ bin/status
 永久删除前先验证备份和实际路径。仅在已正常移除的目标目录执行 `bin/purge`，核对显示的目录，依次输入 `DELETE` 和完整实例 UUID。清除会删除该实例数据、凭据、配置和运行状态，保留冷备份。路径、容器、挂载或密钥不符时停止处理，先查明归属。
 
 Usage 移除采集账号时先撤销该账号的授权密钥，再等待专属 SSH 连接和系统会话释放账号，最多等待 60 秒。若仍有进程占用，工具会停止清理。核对账号、目录和进程后，回到原目录重试 bin/remove。不要强制删除用户或批量结束同 UID 进程。
+
+## 业务容器名称
+
+容器名格式为 `cube-应用类型-完整实例UUID-组件`。同机运行多个同类站点时，先在门户核对完整 UUID，再执行维护命令。
+
+| 应用类型 | 组件 |
+| --- | --- |
+| ai | web、bindings |
+| usage | web、mysql |
+| ayakaleaf | web、mongo、redis、git-bridge、bindings |
+
+本地构建的镜像仓库名也包含应用类型和 UUID。预构建镜像继续使用 images.lock 中的组织镜像名和摘要。Compose 项目名仍为 `cube-<UUID>`，内部服务名、网络、目录和身份标识保持不变。使用现有目录升级时，先执行 `bin/backup`，再执行 `bin/up`。首次切换会重建容器，需安排停机窗口。更新直接引用容器名称的监控和备份脚本，建议按标签查找。
+
+```bash
+uuid=$(python3 -c 'import json; print(json.load(open("runtime/state.json"))["identity"]["instance"])')
+docker ps -a --filter "label=org.cube.instance=$uuid" --format '{{.Names}} {{.Status}}'
+```

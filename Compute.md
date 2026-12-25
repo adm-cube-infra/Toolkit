@@ -4,6 +4,8 @@
 
 每台计算机只安装一个计算节点。先核实内网 DNS、管理机允许接入的 IPv4 网段、时间同步、本地应急账号与 SSH。保留应急终端。在已有主机上备份 SSH、PAM、sudo、NSS、用户目录和任务，清点本地用户名、UID、GID。接入不会把既有本地账号自动关联给同名用户。已有 SSSD、Cube 或旧台账采集数据时先按 [Compute 部署指南](https://github.com/adm-cube-infra/Compute/blob/main/Deploy.md) 复核和隔离。
 
+管理端使用 DNS 模式时，先在门户的节点登记页查看下一台节点的域名。在管理机上执行 `getent ahostsv4 server1.internal.example.org | awk '{print $1}' | sort -u`，把示例域名换成页面显示的值。结果应只有待登记的内网 IPv4。解析缺失或返回不同地址时不会签发令牌，修正 DNS 或测试环境的 hosts 后再登记。
+
 1. 用 IAM 超级管理员在门户添加计算节点，填写名称、内网 IP，按需指定 UUID。下载配置，安全复制到节点的 /root/config.yaml。节点只访问内网门户，不需要 Web HTTPS 私钥。
 2. 在目标节点执行下方命令。安装器先对照配置校验 SHA256，使用管理端发布的接入包。Debian 软件源须可用。不要把令牌作为命令行参数或写入日志。
 3. 在门户核对完整 UUID、IP 和主机指纹，确认启用。先使用受限测试账号验证无授权拒绝，再授予此节点的 SSH 权限，测试登录与 sudo 边界。保留应急登录通道。

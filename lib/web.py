@@ -110,6 +110,16 @@ def name(ctx):
     return "cube-" + ctx.instance
 
 
+def prefix_for(ctx):
+    app = {"overleaf": "ayakaleaf", "ai": "ai", "usage": "usage"}[ctx.kind]
+    return f"cube-{app}-{ctx.instance}"
+
+
+def container(ctx, service):
+    role = {"sharelatex": "web", "ai": "web", "db": "mysql"}.get(service, service)
+    return f"{prefix_for(ctx)}-{role}"
+
+
 def compose(ctx, *args, **kw):
     return run("docker", "compose", *args, cwd=project(ctx), **kw)
 
@@ -229,7 +239,7 @@ def image(ctx, key, source=None):
         ).returncode:
             run("docker", "pull", ref)
     else:
-        prefix = name(ctx) + "-" + key + ":"
+        prefix = prefix_for(ctx) + "-" + key + ":"
         args = []
         mirror = os.environ.get("CUBE_DEBIAN_MIRROR") if key == "bindings" else None
         if mirror:
@@ -529,7 +539,7 @@ def render_app(ctx, info, d):
 def write_compose(ctx, services):
     for key, entry in services.items():
         entry["labels"] = {"org.cube.instance": ctx.instance, "org.cube.owner": ctx.state["owner"]}
-        entry["container_name"] = f"{name(ctx)}-{key}-1"
+        entry["container_name"] = container(ctx, key)
     data = dict(
         name=name(ctx),
         services=services,
@@ -752,11 +762,17 @@ def inspect_docker(ctx, web):
                     not src.is_relative_to(ctx.data) and not ctx.data.is_relative_to(src),
                     "其他容器引用本实例数据 " + row["Name"],
                 )
-            require(not row["Name"].startswith("/" + name(ctx) + "-"), "容器同名冲突")
+            require(
+                not row["Name"].startswith(("/" + name(ctx) + "-", "/" + prefix_for(ctx) + "-")),
+                "容器同名冲突",
+            )
             continue
         key = labels["com.docker.compose.service"]
+        allowed = {"/" + container(ctx, key)}
+        if not web.get("typed_names"):
+            allowed.add(f"/{name(ctx)}-{key}-1")
         require(
-            owned(ctx, labels) and key in expected and row["Name"] == f"/{name(ctx)}-{key}-1",
+            owned(ctx, labels) and key in expected and row["Name"] in allowed,
             "容器归属不符 " + row["Name"],
         )
         ours.add(row["Id"])
@@ -940,7 +956,7 @@ def install_edge(ctx, info, d):
     put(base / "app-path", str(app))
     put(base / "config", json.dumps(receiver))
     put(base / "id-host", urlsplit(d["issuer"]).hostname)
-    put(base / "web-container", f"{name(ctx)}-{SERVICE[ctx.kind]}-1")
+    put(base / "web-container", container(ctx, SERVICE[ctx.kind]))
     put(base / "site_keys.py", (edge / "site_keys.py").read_text())
     if ctx.kind == "usage":
         put(base / "mysql_tls.py", (edge / "mysql_tls.py").read_text())
@@ -1149,6 +1165,7 @@ def remember(ctx):
     require(config["name"] == name(ctx))
     web["mounts"] = {}
     for key, service_cfg in config["services"].items():
+        require(service_cfg["container_name"] == container(ctx, key), "容器名称与实例不符")
         web["mounts"][key] = {}
         for m in service_cfg.get("volumes", []):
             require(m["type"] == "bind")
@@ -1182,7 +1199,10 @@ def up(ctx):
         restored = {}
         for key, current in ctx.state["web_images"].items():
             ref = ctx.images.get(key, current)
-            prefix = name(ctx) + "-" + key + ":"
+            prefix = prefix_for(ctx) + "-" + key + ":"
+            legacy = name(ctx) + "-" + key + ":"
+            if ref.startswith(legacy):
+                prefix = legacy
             if ref.startswith(prefix):
                 identifier = ref.removeprefix(prefix)
                 require(
@@ -1228,7 +1248,10 @@ def up(ctx):
         wait_for(lambda: healthy(ctx, d), 240 if ctx.kind == "overleaf" else 90)
         if ctx.kind != "overleaf":
             proxy(ctx, info)
+        # Compose reconciles the existing project without changing its network.
         verify(ctx)
+        inspect_docker(ctx, dict(web, typed_names=True))
+        web["typed_names"] = True
         run("systemctl", "is-active", manifest(ctx)[3].name)
         ctx.images = {**ctx.images, **ctx.state["web_images"]}
         if ticket:

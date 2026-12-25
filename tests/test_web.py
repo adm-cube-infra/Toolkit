@@ -118,7 +118,8 @@ class WebTests(unittest.TestCase):
             self.assertEqual(key, (project / "instance_key").read_text())
             cfg = yaml.safe_load(raw)
             self.assertEqual(cfg["name"], "cube-" + self.ctx.instance)
-            for service in cfg["services"].values():
+            for key, service in cfg["services"].items():
+                self.assertEqual(service["container_name"], web.container(self.ctx, key))
                 self.assertEqual(service["labels"]["org.cube.instance"], self.ctx.instance)
                 self.assertTrue(all(p.startswith("127.0.0.1:") for p in service.get("ports", [])))
             if kind == "overleaf":
@@ -129,6 +130,18 @@ class WebTests(unittest.TestCase):
                     data["bindings"]["environment"]["OVERLEAF_REDIS_PASS"],
                     data["sharelatex"]["environment"]["OVERLEAF_REDIS_PASS"],
                 )
+
+    def test_scoped_names_preserve_compose_identity(self):
+        for kind, app, service, role in (
+            ("ai", "ai", "ai", "web"),
+            ("usage", "usage", "db", "mysql"),
+            ("usage", "usage", "web", "web"),
+            ("overleaf", "ayakaleaf", "sharelatex", "web"),
+            ("overleaf", "ayakaleaf", "git-bridge", "git-bridge"),
+        ):
+            self.ctx.kind = kind
+            self.assertEqual(web.container(self.ctx, service), f"cube-{app}-{self.ctx.instance}-{role}")
+            self.assertEqual(web.name(self.ctx), "cube-" + self.ctx.instance)
 
     def test_wrong_mount_owner_and_path_are_rejected(self):
         c = self.ctx
@@ -154,6 +167,11 @@ class WebTests(unittest.TestCase):
             return {"ps": "container", "inspect": json.dumps([row]), "network": ""}[args[1]]
 
         with patch.object(web, "output", side_effect=inspect):
+            web.inspect_docker(c, info)
+            info["typed_names"] = True
+            with self.assertRaises(ValueError):
+                web.inspect_docker(c, info)
+            row["Name"] = "/" + web.container(c, "ai")
             web.inspect_docker(c, info)
             mount["Source"] = "/another/instance"
             with self.assertRaises(ValueError):

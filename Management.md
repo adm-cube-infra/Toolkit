@@ -57,7 +57,7 @@ smtp:
 ```sh
 readlink -f /root/lab
 findmnt -T /root/lab/auth/database
-docker inspect auth-postgresql-1 --format '{{range .Mounts}}{{println .Source .Destination}}{{end}}'
+docker inspect "$(docker compose -p auth ps -aq postgresql)" --format '{{range .Mounts}}{{println .Source .Destination}}{{end}}'
 runuser -u postgres -- psql -X -p 15432 -d cube_portal -c 'SHOW data_directory' -c 'SHOW listen_addresses'
 python3 /root/lab/cube-portal/database/identity.py
 systemctl is-active cube-policy cube-slo cube-check cube-push cube-enroll.timer cube-roles.timer sssd ssh
@@ -65,7 +65,7 @@ sshd -t && visudo -c
 ```
 
 3. 从接入网段访问内网 Portal，完成登录、管理员邮箱验证和注销。新开 SSH 会话验证本地应急访问。确认 `/join/install.py` 与 `/join/package.tgz` 可下载。安装阶段会回读两个文件并逐字节比较。
-4. 启用了 BMC 时，首装未分配设备的 `cube-bmc-radius` 通常处于 `created` 或 `exited`。门户登记有效设备后才启动 RADIUS。在仍有其他设备的情况下只移除目标设备，禁止以移除整套管理端代替单台退役。
+4. 启用了 BMC 时，首装未分配设备的 `cube-bmc-<Outpost UUID>-radius` 通常处于 `created` 或 `exited`。门户登记有效设备后才启动 RADIUS。在仍有其他设备的情况下只移除目标设备，禁止以移除整套管理端代替单台退役。
 
 安装进度记录在 `runtime/state.json`。中断后先检查最后一个安装阶段和相关日志，修复原因再执行 `bin/up`。已完成的阶段会跳过。若引导脚本提示同名 LDAP 或 Portal 已存在，先核对原数据库和密钥，切勿删除进度记录或重复初始化。重复启动不重置账号、密钥或策略。已登记的配置发生变化时会拒绝继续，下载缓存路径除外。
 
@@ -82,6 +82,23 @@ sshd -t && visudo -c
 
 管理端同时涉及 Authentik 数据迁移、Portal SQL、系统服务及 PAM/SSSD。当前 `bin/upgrade`、`bin/rollback` 和 `bin/build` 不执行管理机跨版本变更。重复 `bin/up` 只启动已部署版本。
 
-升级前先冻结接入和策略操作，保存整机快照和 `bin/backup`，在隔离副本验证目标版本。按照各仓库的升级说明比对渲染树及数据库迁移。Portal 的在线进程统一由 `policy/storage.py` 或 `domains.env` 读取 DSN。单独执行 Portal 的 SQL、导入或备份脚本时，应显式指定 `PGPORT=15432` 或 `-p 15432`，并先检查 `SHOW data_directory`。SSO 的 SQL 仍在 `auth-postgresql-1` 内执行。切勿对现有 Portal 重跑首次建库的 `schema.sql`。
+升级前先冻结接入和策略操作，保存整机快照和 `bin/backup`，在隔离副本验证目标版本。按照各仓库的升级说明比对渲染树及数据库迁移。Portal 的在线进程统一由 `policy/storage.py` 或 `domains.env` 读取 DSN。单独执行 Portal 的 SQL、导入或备份脚本时，应显式指定 `PGPORT=15432` 或 `-p 15432`，并先检查 `SHOW data_directory`。SSO 的 SQL 仍在 `auth` 项目的 `postgresql` 服务内执行。切勿对现有 Portal 重跑首次建库的 `schema.sql`。
 
 保留 `registered.json`、策略修订、受管密钥和实例登记。站点、系统单元、Compose 配置及数据库目录有归属检查，手工替换可能阻止后续启动或移除。先在演练机确认兼容性、回滚路径和接管方案，再安排生产变更。数据库已有不可逆迁移时，应成套恢复原数据库、代码、密钥与登记，不能只退回镜像。
+
+## 管理节点容器命名
+
+SSO 使用 `cube-sso-<SSO UUID>-<组件>`，组件为 `postgresql`、`server`、`worker` 和 `ldap`。管理节点与 SSO 各有自己的 UUID。
+
+多台 BMC 共用 `cube-bmc-<Outpost UUID>-radius`。UUID 来自 authentik 的 Cube BMC Outpost，与单台设备的 UUID 分开保存。增删设备时容器名保持不变。Compose 项目仍为 `cube-bmc-radius`。
+
+用项目和服务名定位容器，包含停止的实例。
+
+```bash
+docker compose -p auth ps -a
+docker compose -p ldap ps -a
+# 已安装 BMC 时执行
+docker compose -p cube-bmc-radius ps -a
+```
+
+旧版管理机需在维护窗口配套更新 SSO、Portal、BMC 和 Toolkit，保留原数据库、安装密钥、UUID 与挂载。旧版 Toolkit 的容器名和 Compose 文件有归属校验，直接改名或仅替换 Toolkit 会导致校验失败。管理机尚无自动跨版本升级命令。

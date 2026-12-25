@@ -31,7 +31,7 @@ class ManagementTest(unittest.TestCase):
         cfg = yaml.safe_load((ROOT / "config.example.yaml").read_text())
         cfg["instance"] = str(uuid4())
         self.ctx = SimpleNamespace(
-            config=cfg, data=self.data, instance=cfg["instance"], state={}, save=Mock()
+            config=cfg, data=self.data, instance=cfg["instance"], state={"core_ids": {"sso": str(uuid4())}}, save=Mock()
         )
 
     def test_idempotent_credentials(self):
@@ -50,6 +50,8 @@ class ManagementTest(unittest.TestCase):
             self.assertEqual(env.read_bytes(), first)
             self.assertEqual(env.stat().st_mode & 0o777, 0o600)
         auth = yaml.safe_load((self.lab / "auth/compose.yaml").read_text())
+        for key, service in auth["services"].items():
+            self.assertEqual(service["container_name"], f"cube-sso-{self.ctx.state['core_ids']['sso']}-{key}")
         self.assertEqual(
             auth["services"]["postgresql"]["volumes"],
             ["./database:/var/lib/postgresql/data"],
@@ -81,7 +83,7 @@ class ManagementTest(unittest.TestCase):
             if args[1] == "inspect":
                 return json.dumps([cfg])
             return (
-                "auth-postgresql-1"
+                m.sso_name(ctx, "postgresql")
                 if "label=com.docker.compose.project=auth" in args
                 else ""
             )
@@ -91,6 +93,14 @@ class ManagementTest(unittest.TestCase):
             cfg["Mounts"][0]["Source"] = str(self.lab / "foreign")
             with self.assertRaisesRegex(RuntimeError, "挂载"):
                 m.verify_projects(ctx)
+
+    def test_foreign_project_using_sso_name(self):
+        name = m.sso_name(self.ctx, "server")
+        def docker(*args):
+            return name if args[1] == "ps" and "--filter" not in args else ""
+        with patch.object(m, "run", side_effect=docker):
+            with self.assertRaisesRegex(RuntimeError, "其他项目"):
+                m.verify_projects(self.ctx)
 
     def test_directory_replacement(self):
         ctx = self.ctx
@@ -155,7 +165,7 @@ class ManagementTest(unittest.TestCase):
             status="running",
             management_ready=True,
             pg_version="17",
-            core_ids={"management": self.ctx.instance},
+            core_ids={"management": self.ctx.instance, "sso": str(uuid4())},
         )
         (self.lab / ".instance").write_text(self.ctx.instance)
         (self.lab / "guard").mkdir()

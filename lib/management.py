@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import yaml
 
@@ -375,17 +375,32 @@ def compose(name, folder, *args):
     return run("docker", "compose", "-p", name, *args, cwd=folder)
 
 
+def radius_name():
+    outpost = json.loads(Path("/etc/cube-policy/bmc.json").read_text())["outpost"]
+    return f"cube-bmc-{UUID(outpost)}-radius"
+
+
+def sso_name(ctx, service):
+    return f"cube-sso-{UUID(ctx.state['core_ids']['sso'])}-{service}"
+
+
 def verify_projects(ctx, fresh=False):
+    radius = None
+    if not fresh and ctx.config["bmc"]["enabled"] and (
+        ctx.state.get("management_ready") or Path("/etc/cube-policy/bmc.json").exists()
+    ):
+        radius = radius_name()
     for project, folder in projects(ctx):
         label = "com.docker.compose.project=" + project
         names = run(
             "docker", "ps", "-a", "--filter", "label=" + label, "--format", "{{.Names}}"
         ).splitlines()
-        expected = (
-            [project + "-" + s + "-1" for s in PROJECTS[project]]
-            if project in PROJECTS
-            else [project]
-        )
+        expected = {}
+        if not fresh:
+            if project in PROJECTS:
+                expected = {sso_name(ctx, s): s for s in PROJECTS[project]}
+            elif radius:
+                expected = {radius: "radius"}
         if (
             ctx.state.get("management_ready")
             and ctx.state.get("status") != "removed"
@@ -393,10 +408,13 @@ def verify_projects(ctx, fresh=False):
         ):
             require(set(names) == set(expected), "管理容器缺失 " + project)
         if fresh:
+            # Component UUIDs only exist after setup. Reserve the Compose projects first.
+            require(not names, "容器项目冲突 " + project)
+        elif expected:
             all_names = run("docker", "ps", "-a", "--format", "{{.Names}}").splitlines()
             require(
-                not names and not set(expected).intersection(all_names),
-                "容器名或项目冲突 " + project,
+                not set(expected).intersection(set(all_names) - set(names)),
+                "容器名被其他项目占用 " + project,
             )
         require(set(names) <= set(expected), "发现未登记的容器 " + project)
         if project in PROJECTS:
@@ -410,11 +428,9 @@ def verify_projects(ctx, fresh=False):
                     not fresh and (net.get("Labels") or {}).get(LABEL) == ctx.instance,
                     "网络归属冲突 " + network,
                 )
-                allowed = expected + (
-                    ["cube-bmc-radius"]
-                    if project == "ldap" and ctx.config["bmc"]["enabled"]
-                    else []
-                )
+                allowed = set(expected)
+                if project == "ldap" and radius:
+                    allowed.add(radius)
                 require(
                     all(
                         endpoint["Name"] in allowed
@@ -434,7 +450,7 @@ def verify_projects(ctx, fresh=False):
                 require(labels.get(LABEL) == ctx.instance, "容器归属冲突 " + name)
             service = labels["com.docker.compose.service"]
             require(
-                name == (f"{project}-{service}-1" if project in PROJECTS else project),
+                expected[name] == service,
                 "容器服务名不符",
             )
             mounts = expected_mounts(ctx, service)
@@ -579,7 +595,8 @@ def configure_compose(ctx, name):
     cfg = yaml.safe_load((LAB / "cube-sso" / (name + ".yml")).read_text())
     labels = {LABEL: ctx.instance}
     cfg["networks"] = {"default": {"labels": labels}}
-    for svc in cfg["services"].values():
+    for service, svc in cfg["services"].items():
+        svc["container_name"] = sso_name(ctx, service)
         svc["labels"] = labels
     if name == "auth":
         del cfg["volumes"]
@@ -1063,7 +1080,7 @@ def stop(ctx):
     if ctx.config["bmc"]["enabled"]:
         if (
             run(
-                "docker", "inspect", "cube-bmc-radius", "--format", "{{.State.Running}}"
+                "docker", "inspect", radius_name(), "--format", "{{.State.Running}}"
             )
             == "true"
         ):
@@ -1284,7 +1301,7 @@ def assert_databases_stopped(ctx):
             run(
                 "docker",
                 "inspect",
-                "auth-postgresql-1",
+                sso_name(ctx, "postgresql"),
                 "--format",
                 "{{.State.Running}}",
             )

@@ -1,5 +1,6 @@
 """Local, serialized per-host lifecycle commands."""
 
+import copy
 import fcntl
 import importlib
 import json
@@ -19,6 +20,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
+import release
+
 STORE = Path("/var/lib/cube")
 WEB = ("usage", "ai", "overleaf")
 
@@ -99,9 +102,11 @@ class Context:
         self.record = self.runtime / "state.json"
         require(not self.record.is_symlink(), "状态文件不可为链接")
         self.state = json.loads(self.record.read_text()) if self.record.exists() else {}
+        self.previous_config = copy.deepcopy(self.state.get("installed_config", release.config(self)))
         self.images = {}
+        self.revisions = {}
         for line in (ROOT / "images.lock").read_text().splitlines():
-            ref, _ = line.split()
+            ref, revision = line.split()
             require(
                 re.fullmatch(
                     r"ghcr.io/adm-cube-infra/cube-[a-z-]+:[\w.-]+@sha256:[0-9a-f]{64}",
@@ -109,7 +114,11 @@ class Context:
                 ),
                 "镜像锁无效",
             )
-            self.images[ref.split("/cube-")[1].split(":")[0]] = ref
+            key = ref.split("/cube-")[1].split(":")[0]
+            require(key not in self.images, "镜像锁重复")
+            require(re.fullmatch("[a-f0-9]{40}", revision), "镜像构建来源无效")
+            self.revisions[key] = revision
+            self.images[key] = ref
         self.module = importlib.import_module("web" if self.kind in WEB else self.kind)
         self.identity = dict(
             instance=self.instance,
@@ -171,6 +180,10 @@ class Context:
                 return dst
         elif dst.exists():
             require((self.runtime / "offline").is_file(), "无版本信息，请核对离线源码")
+            recorded = self.state.get("applied", {}).get("versions", {}).get(name)
+            require(not recorded or recorded == rev or
+                    (dst / ".cube-commit").is_file() and (dst / ".cube-commit").read_text().strip() == rev,
+                    "离线组件版本已变化，请先核对并更新离线源码 " + name)
             return dst
         dst.parent.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=dst.parent) as td:
@@ -198,7 +211,7 @@ class Context:
         self.verify()
         self.module.lifecycle(self, op)
 
-    def backup(self):
+    def backup(self, hold=False):
         require(self.state["status"] in ("running", "stopped", "removed"), "未完成部署")
         if hasattr(self.module, "verify"):
             self.module.verify(self)
@@ -232,7 +245,7 @@ class Context:
             tmp.rename(archive)
             print("冷备份", archive)
         finally:
-            if restart:
+            if restart and (not hold or not archive.exists()):
                 self.lifecycle("start")
 
     def purge(self):
@@ -269,37 +282,78 @@ class Context:
         s = self.state
         if op == "build":
             require(self.kind in WEB, "只有 Web 组件提供镜像构建")
-        if op == "upgrade":
-            require(
-                self.kind != "management",
-                "管理端请按各组件升级指南更新，先执行 bin/backup",
-            )
-        if op == "check":
-            m.check(self)
-            print(self.kind, self.instance, self.arch, self.data)
-            return
-        if op in ("up", "prepare", "upgrade", "build"):
-            m.check(self)
-            self.register()
+        if op in ("check", "plan", "up", "prepare", "upgrade", "build"):
+            existing = s.get("status") in ("running", "stopped")
             if op == "upgrade":
-                require(s["status"] == "running", "请先启动实例")
-                self.backup()
-                s["previous"] = s.get("release", {})
-                self.save()
+                require(existing, "请先完成首次安装")
             if op == "build":
                 self.config["build"] = True
-            m.prepare(self)
-            if op == "prepare":
+            previous = s.get("applied", {})
+            self.target = release.target(self)
+            m.check(self)
+            print(self.kind, self.instance, release.describe(self, previous), flush=True)
+            if op == "plan":
+                release.details(self, previous)
+            if op in ("check", "plan"):
                 return
-            m.up(self)
-            if self.config.pop("token", None) is not None:
-                write(
-                    self.file,
-                    yaml.safe_dump(self.config, allow_unicode=True, sort_keys=False),
-                )
-            s.update(status="running", release=self.images)
+            original = yaml.safe_load(self.file.read_text())
+            if op != "build":
+                require(self.config == original, "执行期间配置文件已变化，请重新核对")
+            self.register()
+            if op == "prepare":
+                m.prepare(self)
+                return
+            if existing:
+                if self.target == previous and op == "up" and not self.config.get("token"):
+                    if hasattr(m, "unchanged"):
+                        m.unchanged(self)
+                    else:
+                        self.lifecycle("start")
+                    s["status"] = "running"
+                    self.save()
+                    return
+                require(not self.config.get("token"), "已有实例更新不接受新的注册令牌")
+                if hasattr(m, "preflight"):
+                    m.preflight(self, previous)
+                before = copy.deepcopy(s.get("release", {}))
+                if getattr(self, "config_only", False):
+                    m.reconfigure(self, previous)
+                    s.update(installed_config=release.config(self), applied=self.target)
+                    self.save()
+                    print("配置更新完成")
+                    return
+                desired = self.config
+                try:
+                    self.config = self.previous_config
+                    self.backup(hold=self.kind == "management")
+                finally:
+                    self.config = desired
+                print("备份已校验，应用更新", flush=True)
+                m.update(self, previous)
+                s["previous"] = before
+            else:
+                m.prepare(self)
+                m.up(self)
+            self.config.pop("token", None)
+            if op == "build" and not original.get("build"):
+                self.config.pop("build", None)
+            if self.config != original:
+                require(yaml.safe_load(self.file.read_text()) == original, "执行期间配置文件已变化，已保留手工修改")
+                write(self.file, yaml.safe_dump(self.config, allow_unicode=True, sort_keys=False))
+            applied = self.target
+            if self.kind == "compute":
+                # The installer digest advances only after verified delivery.
+                applied = release.target(self)
+            if self.kind == "management" and s.get("status") == "removed":
+                # Restoration uses the retained binaries. Do not pretend a new release ran.
+                applied = previous
+                print("原管理实例已恢复，再执行 bin/up 检查待升级版本")
+            s.update(status="running", release=self.images, applied=applied,
+                     installed_config=release.config(self))
         else:
             require(s, "未找到此实例的部署记录")
+            if s.get("installed_config") and op != "collect":
+                self.config = self.previous_config
             if op == "purge":
                 return self.purge()
             if op == "backup":
@@ -316,6 +370,7 @@ class Context:
                 )
                 self.images = s["previous"]
                 m.up(self)
+                s.pop("applied", None)
                 s.update(status="running", previous=s["release"], release=self.images)
             else:
                 require(

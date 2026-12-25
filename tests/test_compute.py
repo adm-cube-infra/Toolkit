@@ -34,7 +34,7 @@ class ComputeTest(unittest.TestCase):
             change.start()
             self.addCleanup(change.stop)
         for mock in (
-            patch.object(compute, "check"),
+            patch.object(compute, "local_check"),
             patch.object(compute, "system"),
             patch.object(compute.sp, "run"),
         ):

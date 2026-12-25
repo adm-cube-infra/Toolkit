@@ -241,6 +241,9 @@ def check(ctx):
         )
     if not ctx.state.get("management_ready"):
         render(ctx)
+    if ctx.state.get("management_ready"):
+        from management_update import validate
+        validate(ctx)
     if "core_ids" in ctx.state:
         verify(ctx)
     else:
@@ -486,16 +489,16 @@ def stamp(path):
     return [info.st_dev, info.st_ino]
 
 
-def config_id(ctx):
+def config_id(ctx, config=None):
     # The download cache is only needed when the package is built.
-    cfg = {k: v for k, v in ctx.config.items() if k not in ("client_cache", "build")}
+    cfg = {k: v for k, v in (config or ctx.config).items() if k not in ("client_cache", "build")}
     return hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
 
 
 def verify(ctx):
     base = ctx.data / "lab"
     require(
-        ctx.state.get("management_config", config_id(ctx)) == config_id(ctx),
+        ctx.state.get("management_config", config_id(ctx)) in {config_id(ctx), config_id(ctx, getattr(ctx, "previous_config", None))},
         "管理配置与安装记录不符，请先核对站点与实例",
     )
     for path, original in ctx.state.get("management_dirs", {}).items():
@@ -802,6 +805,8 @@ def database(ctx):
             data=(LAB / "cube-portal/database" / (schema + ".sql")).read_text(),
         )
     identity(ctx, init=True)
+    from management_update import migrate
+    migrate(ctx)
 
 
 def identity(ctx, init=False):
@@ -837,6 +842,13 @@ def join_package(ctx):
         folder = Path(tmp)
         (folder / "collector").mkdir()
         shutil.copytree(LAB / "cube-compute", folder / "cube-compute")
+        import release
+        refs = release.pins(ctx.root)
+        installer = folder / "cube-compute/join/install.py"
+        with installer.open("a") as f:
+            f.write("\n# toolkit-versions: " + json.dumps(
+                {key: refs[key] for key in ("Compute", "Portal")}, sort_keys=True
+            ) + "\n")
         shutil.copytree(LAB / "cube-portal/bindings", folder / "bindings")
         shutil.copyfile(
             LAB / "cube-portal/policy/nodeproof.py", folder / "nodeproof.py"
@@ -1374,3 +1386,17 @@ def backup_paths(ctx):
                 require(key.resolve() == key, "接入账号密钥路径异常")
                 paths.append(key)
     return paths
+
+def preflight(ctx, previous):
+    import management_update
+    management_update.prepare(ctx, previous)
+
+
+def update(ctx, previous):
+    import management_update
+    management_update.apply(ctx, previous)
+
+
+def reconfigure(ctx, previous):
+    import management_update
+    management_update.reconfigure(ctx, previous)

@@ -1,6 +1,7 @@
 """Install one IAM Web application. All persistent application files use ctx.data."""
 
 import contextlib
+import copy
 import hashlib
 import http.client
 import ipaddress
@@ -1070,13 +1071,14 @@ def proxy(ctx, info):
         raise
 
 
-def launch_usage(ctx):
+def launch_usage(ctx, *, recreate=False):
     cluster = project(ctx)
     compose(ctx, "up", "-d", "--wait", "db")
     env = {**machine_env(), "ADM_ETC": str(ctx.data / "unified"), "CUBE_INSTANCE_UUID": ctx.instance}
     for cmd in (["bootstrap_db.py"], ["cluster_schema.py"], ["topology.py", "sync"]):
         run("python3", "scripts/" + cmd[0], *cmd[1:], cwd=cluster, env=env)
-    compose(ctx, "up", "-d", "--wait", "--no-build", "--pull", "never", "web")
+    flags = ["--force-recreate"] if recreate else []
+    compose(ctx, "up", "-d", "--wait", "--no-build", "--pull", "never", *flags, "web")
     recovery = ctx.data / "app/recovery"
     if not ctx.state["web"].get("initialized"):
         if not recovery.exists():
@@ -1159,13 +1161,17 @@ def healthy(ctx, d):
     return (manifest(ctx)[1] / "local/status.sock").is_socket()
 
 
-def remember(ctx):
+def remember(ctx, previous_images=None):
     web = ctx.state["web"]
     config = json.loads(output("docker", "compose", "config", "--format", "json", cwd=project(ctx)))
     require(config["name"] == name(ctx))
     web["mounts"] = {}
     for key, service_cfg in config["services"].items():
         require(service_cfg["container_name"] == container(ctx, key), "容器名称与实例不符")
+        if previous_images and key in ("db", "mongo", "redis"):
+            # An older database engine may no longer understand the upgraded files.
+            image_id = output("docker", "image", "inspect", service_cfg["image"], "--format", "{{.Id}}")
+            require(image_id == previous_images[key], "数据库引擎版本变化，请单独安排数据库迁移")
         web["mounts"][key] = {}
         for m in service_cfg.get("volumes", []):
             require(m["type"] == "bind")
@@ -1193,7 +1199,186 @@ def remember(ctx):
     ctx.save()
 
 
-def up(ctx):
+def deployed(ctx):
+    """Read existing credentials without claiming a new registration during upgrades."""
+    app = ctx.data / "app"
+    info = json.loads((app / "registration.json").read_bytes())
+    d = json.loads((app / "access.json").read_bytes())
+    validate(ctx, info, d)
+    require(info.get("confirmed") and not info.get("removed"), "请先完成实例接入")
+    require(d["client_id"] == ctx.state["web"]["site"])
+    require(not ctx.config.get("token"), "已有实例升级不能同时更换接入令牌")
+    if ctx.kind == "usage":
+        require(ctx.state["web"].get("initialized"), "Usage 初始化记录缺失")
+        require((project(ctx) / "applications.json").is_file(), "Usage 采集来源清单缺失")
+    return info, d
+
+
+def service_images(ctx, *, running=True):
+    """Require every expected service, including Git Bridge, to use its local image."""
+    services = json.loads(output("docker", "compose", "config", "--format", "json", cwd=project(ctx)))[
+        "services"
+    ]
+    require(services.keys() == ctx.state["web"]["mounts"].keys(), "服务清单不符")
+    ids = output("docker", "compose", "ps", "--all", "-q", cwd=project(ctx)).split()
+    require(len(ids) == len(services), "Web 容器不完整")
+    images = {}
+    for row in json.loads(output("docker", "inspect", *ids)):
+        labels = row["Config"]["Labels"]
+        key = labels["com.docker.compose.service"]
+        require(owned(ctx, labels) and key in services and key not in images)
+        if running:
+            require(row["State"]["Running"], "服务未运行 " + key)
+        ref = services[key]["image"]
+        image_id = output("docker", "image", "inspect", ref, "--format", "{{.Id}}")
+        require(image_id == row["Image"], "容器镜像不符 " + key)
+        images[key] = image_id
+    require(images.keys() == services.keys(), "镜像清单不完整")
+    return images
+
+
+def live_scripts(ctx):
+    for user, record in ctx.state["web"].get("users", {}).items():
+        if "home" in record:
+            script = Path("/home") / user / "live.py"
+            if script.is_file():
+                yield script
+
+
+def deployment_files(ctx):
+    """Only configuration and generated code. Never snapshot database or receiver state here."""
+    base, _, script, unit, site = manifest(ctx)
+    paths = {script, unit, site, *files(ctx)}
+    paths.update(base / k for k in (
+        "config", "app-path", "id-host", "web-container", "site_keys.py", "mysql_tls.py",
+        "status-path", "status.inc", "authority",
+    ))
+    paths.update(ctx.data / "app" / k for k in (
+        "site", "host", "slo", "oidc", "receiver.json", "binding", "instance_uuid",
+        "config.yaml", "variables.env", "redis.conf", "bindings", "summary",
+    ))
+    if ctx.kind == "usage":
+        paths.update(live_scripts(ctx))
+        paths.update(ctx.data / "unified/secrets" / k for k in ("oidc", "iam-summary", "iam-bindings"))
+        for p in project(ctx).rglob("*"):
+            require(not p.is_symlink(), "Usage 部署目录含链接")
+            if p.is_file() and "__pycache__" not in p.parts:
+                paths.add(p)
+    snapshot = {}
+    for p in paths:
+        require(p.resolve() == p)
+        if p.exists():
+            st = p.stat()
+            require(p.is_file() and st.st_nlink == 1, "部署文件类型异常 " + str(p))
+            snapshot[p] = (p.read_bytes(), st.st_mode & 0o777, st.st_uid, st.st_gid)
+    return snapshot
+
+
+def restore_deployment(ctx, snapshot, images, d):
+    web = ctx.state["web"]
+    for path, expected in web["dirs"].items():
+        require(stamp(Path(path)) == expected, "实例目录已替换")
+    for p, (data, mode, uid, gid) in snapshot.items():
+        require(p.resolve() == p)
+        if not p.exists() or p.read_bytes() != data:
+            with tempfile.NamedTemporaryFile(dir=p.parent, delete=False) as f:
+                f.write(data)
+                os.fchown(f.fileno(), uid, gid)
+                os.fchmod(f.fileno(), mode)
+            Path(f.name).replace(p)
+        if str(p) in web["system"]:
+            web["system"][str(p)] = stamp(p)
+    ctx.save()
+    verify(ctx)
+    run("systemctl", "daemon-reload")
+    unit = manifest(ctx)[3].name
+    run("systemctl", "restart", unit)
+    run("nginx", "-t")
+    run("systemctl", "reload", "nginx")
+    # Reopen file bind mounts even if the restored image reference did not change.
+    compose(ctx, "up", "-d", "--no-build", "--pull", "never", "--force-recreate")
+    wait_for(lambda: healthy(ctx, d), 240)
+    run("systemctl", "is-active", unit)
+    verify(ctx)
+    require(service_images(ctx) == images, "回退镜像与升级前不符")
+    if ctx.state["status"] == "stopped":
+        lifecycle(ctx, "stop")
+
+
+def update(ctx, previous):
+    info, d = deployed(ctx)
+    verify(ctx)
+    images = service_images(ctx, running=ctx.state["status"] == "running")
+    snapshot = deployment_files(ctx)
+    old = copy.deepcopy(ctx.state)
+    # A previous standalone prepare may already have staged different images.
+    release = old["release"]
+    old["web_images"] = {key: release[key] for key in old["web_images"]}
+    try:
+        prepare(ctx)
+    except Exception:
+        ctx.state.update(old)
+        ctx.save()
+        raise
+    try:
+        up(ctx, existing=(info, d), previous_images=images)
+        service_images(ctx)
+    except Exception as failure:
+        ctx.state.update(old)
+        ctx.images = release
+        try:
+            restore_deployment(ctx, snapshot, images, d)
+        except Exception as recovery:
+            ctx.state["web_recovery_required"] = True
+            ctx.save()
+            raise RuntimeError("Web 升级失败，自动恢复未通过核验。请核对冷备份和数据库兼容性") from recovery
+        raise RuntimeError("Web 升级失败，已恢复并核验原配置和镜像。数据库写入未回退") from failure
+    ctx.state.pop("web_recovery_required", None)
+    if ctx.kind == "usage":
+        print("Usage 升级保留原采集范围。若门户来源有变化，请再次执行 bin/up 同步")
+
+
+def same_sources(ctx, nodes):
+    if ctx.state["web"].get("sources_pending"):
+        return False
+    rows = json.loads((project(ctx) / "applications.json").read_text())
+    active = {r["id"]: r for r in rows if not (r.get("retired") or r.get("toolkit_paused"))}
+    for node in nodes:
+        alias = node["id"]
+        require(re.fullmatch("c[1-9][0-9]{0,2}", alias))
+        local = active.pop(alias, {})
+        if any(local.get(k) != node[k] for k in ("instance", "host", "title", "usageGid")):
+            return False
+        if local.get("toolkit_resume") or bool(local.get("toolkit_detached")) != bool(node.get("paused")):
+            return False
+        directory = ctx.data / alias
+        for key, expected in (
+            ("secrets/collector", node["collector"]),
+            ("stream.pub", public_key(node["stream_pub"])),
+        ):
+            path = directory / key
+            require(path.resolve() == path)
+            if not path.is_file() or path.read_text().strip() != expected:
+                return False
+    return not active
+
+
+def unchanged(ctx):
+    info, _ = deployed(ctx)
+    ctx.images = dict(ctx.state["release"])
+    if ctx.kind == "usage":
+        ctx.state["web_images"] = {"usage": ctx.images["usage"]}
+        result = api(ctx, "sources", receipt=info["receipt"])
+        if "nodes" in result and not same_sources(ctx, result["nodes"]):
+            up(ctx, sources=result)
+            service_images(ctx)
+            return
+    # Compose start is idempotent, including when only one service was stopped externally.
+    lifecycle(ctx, "start")
+    service_images(ctx)
+
+
+def up(ctx, *, existing=None, previous_images=None, sources=None):
     if ctx.action == "rollback":
         verify(ctx)
         restored = {}
@@ -1215,33 +1400,38 @@ def up(ctx):
             else:
                 restored[key] = image(ctx, key)
         ctx.state["web_images"] = restored
-    info, d = claim(ctx)
+    info, d = existing or claim(ctx)
     stage = "preflight"
     try:
         require(not info.get("removed"), "恢复需重新下载原实例配置")
         web = allocate(ctx, d)
         stage = "render"
         ticket = None
-        if ctx.kind == "usage" and info.get("confirmed") and ctx.action == "up":
-            result = api(ctx, "sources", receipt=info["receipt"])
-            if "nodes" in result:
-                ticket = result["ticket"]
-                info["nodes"] = result["nodes"]
+        if sources is not None:
+            ticket = sources["ticket"]
+            info["nodes"] = sources["nodes"]
+            web["sources_pending"] = True
+            ctx.save()
         install_edge(ctx, info, d)
         if ctx.kind == "usage":
             render_usage(ctx, info, d)
-            streams(ctx)
+            if existing:
+                for script in live_scripts(ctx):
+                    put(script, (TEMPLATES / "live.py").read_text(), 0o644)
+            else:
+                streams(ctx)
         else:
             render_app(ctx, info, d)
-        remember(ctx)
+        remember(ctx, previous_images)
         stage = "launch"
         if ctx.kind == "usage":
-            launch_usage(ctx)
+            launch_usage(ctx, recreate=bool(existing))
         else:
             if ctx.kind == "overleaf":
                 launch_leaf(ctx, info)
             else:
-                compose(ctx, "up", "-d", "--pull", "never", "ai")
+                flags = ["--force-recreate"] if existing else []
+                compose(ctx, "up", "-d", "--pull", "never", *flags, "ai")
             wait_for(lambda: app_ready(ctx), 240 if ctx.kind == "overleaf" else 90)
             compose(ctx, "up", "-d", "--pull", "never", "bindings")
         stage = "health"
@@ -1256,6 +1446,7 @@ def up(ctx):
         ctx.images = {**ctx.images, **ctx.state["web_images"]}
         if ticket:
             api(ctx, "sources-applied", receipt=info["receipt"], ticket=ticket)
+            web.pop("sources_pending", None)
         if not info.get("confirmed"):
             stage = "receipt"
             args = dict(

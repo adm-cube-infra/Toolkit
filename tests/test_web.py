@@ -199,6 +199,199 @@ class WebTests(unittest.TestCase):
         ):
             web.inspect_docker(self.ctx, self.ctx.state["web"])
 
+    def installed(self):
+        c = self.ctx
+        c.config = {}
+        c.images = {"ai": "target"}
+        c.state.update(
+            release={"ai": "old", "bindings": "old-local"},
+            status="running",
+            web_images={"ai": "staged", "bindings": "staged-local"},
+        )
+        self.info["confirmed"] = True
+        app = self.tmp / "app"
+        self.manifest = tuple(self.tmp / k for k in ("base", "socket", "script", "edge.service", "site"))
+        self.enterContext(patch.object(web, "manifest", return_value=self.manifest))
+        web.put(app / "access.json", json.dumps(self.d))
+        web.put(app / "registration.json", json.dumps(self.info))
+        web.put(app / "compose.yaml", "old compose")
+        web.put(self.manifest[-1], "old site")
+        c.state["web"].update(
+            dirs={str(app): web.stamp(app)},
+            system={str(self.manifest[-1]): web.stamp(self.manifest[-1])},
+            mounts={"ai": {}},
+        )
+        return c
+
+    def test_restore_generated_files_and_images_preserve_database(self):
+        c = self.installed()
+        web.put(self.tmp / "sqlite/db", "original")
+        web.put(self.tmp / "other/site", "unrelated")
+        web.put(self.manifest[1] / "revoked.json", "original")
+        old = c.state["release"].copy()
+
+        def failed(ctx, **kwargs):
+            ctx.state["web_images"] = {"ai": "new"}
+            ctx.state["web"]["typed_names"] = True
+            web.put(self.tmp / "app/compose.yaml", "new compose")
+            web.put(self.manifest[-1], "new site")
+            web.put(self.manifest[1] / "revoked.json", "revocation")
+            web.put(self.tmp / "sqlite/db", "later write")
+            raise RuntimeError("health failure")
+
+        with (
+            patch.object(web, "verify"),
+            patch.object(web, "service_images", return_value={"ai": "old"}) as images,
+            patch.object(web, "prepare"),
+            patch.object(web, "up", side_effect=failed),
+            patch.object(web, "compose") as compose,
+            patch.object(web, "run"),
+            patch.object(web, "healthy", return_value=True) as healthy,
+            patch.object(web.os, "fchown"),
+            self.assertRaisesRegex(RuntimeError, "已恢复并核验"),
+        ):
+            web.update(c, {})
+        self.assertEqual(c.state["release"], old)
+        self.assertEqual(c.state["web_images"], old)
+        self.assertNotIn("typed_names", c.state["web"])
+        self.assertEqual((self.tmp / "app/compose.yaml").read_text(), "old compose")
+        self.assertEqual(self.manifest[-1].read_text(), "old site")
+        self.assertEqual(c.state["web"]["system"][str(self.manifest[-1])], web.stamp(self.manifest[-1]))
+        self.assertEqual((self.tmp / "sqlite/db").read_text(), "later write")
+        self.assertEqual((self.manifest[1] / "revoked.json").read_text(), "revocation")
+        self.assertEqual((self.tmp / "other/site").read_text(), "unrelated")
+        self.assertEqual(web.deployed(c), (self.info, self.d))
+        self.assertEqual(images.call_count, 2)
+        self.assertIn("--force-recreate", compose.call_args.args)
+        healthy.assert_called_once_with(c, self.d)
+
+    def test_failed_recovery_never_claims_success(self):
+        c = self.installed()
+        with (
+            patch.object(web, "verify"),
+            patch.object(web, "service_images", return_value={"ai": "old"}),
+            patch.object(web, "prepare"),
+            patch.object(web, "up", side_effect=RuntimeError()),
+            patch.object(web, "restore_deployment", side_effect=RuntimeError()),
+            self.assertRaisesRegex(RuntimeError, "恢复未通过"),
+        ):
+            web.update(c, {})
+        self.assertTrue(c.state["web_recovery_required"])
+        c.save.assert_called()
+
+    def test_usage_sync_only_when_unchanged(self):
+        self.update("usage")
+        c = self.installed()
+        c.state.update(release={"usage": "old"}, web_images={"usage": "staged"})
+        c.state["web"]["initialized"] = True
+        web.put(web.project(c) / "applications.json", "[]")
+        with (
+            patch.object(web, "verify"),
+            patch.object(web, "service_images", return_value={"web": "old"}),
+            patch.object(web, "prepare") as prepare,
+            patch.object(web, "allocate", return_value=c.state["web"]),
+            patch.object(web, "install_edge"),
+            patch.object(web, "render_usage"),
+            patch.object(web, "remember"),
+            patch.object(web, "launch_usage"),
+            patch.object(web, "healthy", return_value=True),
+            patch.object(web, "run"),
+            patch.object(web, "proxy"),
+            patch.object(web, "inspect_docker"),
+            patch.object(web, "streams") as streams,
+            patch.object(web, "api", return_value={"ticket": "t", "nodes": []}) as api,
+        ):
+            web.update(c, {})
+            api.assert_not_called()
+            streams.assert_not_called()
+            with patch.object(web, "lifecycle") as lifecycle:
+                web.unchanged(c)
+                lifecycle.assert_called_once_with(c, "start")
+            streams.assert_not_called()
+            c.state["web"]["sources_pending"] = True
+            web.unchanged(c)
+            self.assertNotIn("sources_pending", c.state["web"])
+            self.assertEqual([a.args[1] for a in api.call_args_list], ["sources", "sources", "sources-applied"])
+            self.assertEqual(c.state["web_images"], {"usage": "old"})
+            streams.assert_called_once_with(c)
+            prepare.assert_called_once_with(c)
+
+    def test_database_engine_change_refused_before_launch(self):
+        self.update("usage")
+        c = self.ctx
+        cfg = {"name": web.name(c), "services": {
+            "db": {"container_name": web.container(c, "db"), "image": "mysql:new"}
+        }}
+        with (
+            patch.object(web, "output", side_effect=[json.dumps(cfg), "sha256:new"]),
+            self.assertRaisesRegex(ValueError, "数据库引擎"),
+        ):
+            web.remember(c, {"db": "sha256:old"})
+
+    def test_source_comparison_includes_credentials_pause_and_removal(self):
+        self.update("usage")
+        c = self.ctx
+        row = {"id": "c1", "instance": str(uuid4()), "host": "192.0.2.8", "title": "Compute", "usageGid": 10}
+        node = dict(row, collector="f" * 64, stream_pub=self.info["web_pub"])
+        web.put(web.project(c) / "applications.json", json.dumps([row]))
+        web.put(c.data / "c1/secrets/collector", node["collector"])
+        web.put(c.data / "c1/stream.pub", node["stream_pub"] + "\n")
+        self.assertTrue(web.same_sources(c, [node]))
+        self.assertFalse(web.same_sources(c, []))
+        for changed in (
+            {"collector": "e" * 64},
+            {"instance": str(uuid4())},
+            {"host": "192.0.2.9"},
+            {"stream_pub": "ssh-ed25519 " + "B" * 68},
+            {"paused": True},
+        ):
+            with self.subTest(changed=list(changed)):
+                self.assertFalse(web.same_sources(c, [dict(node, **changed)]))
+
+    def test_unchanged_starts_existing_services_without_prepare(self):
+        c = self.installed()
+        with (
+            patch.object(web, "prepare") as prepare,
+            patch.object(web, "lifecycle") as lifecycle,
+            patch.object(web, "service_images") as images,
+        ):
+            web.unchanged(c)
+        prepare.assert_not_called()
+        lifecycle.assert_called_once_with(c, "start")
+        images.assert_called_once_with(c)
+        self.assertEqual(c.images, c.state["release"])
+
+    def test_prepare_failure_preserves_release_and_never_recreates(self):
+        c = self.installed()
+        with (
+            patch.object(web, "verify"),
+            patch.object(web, "service_images", return_value={"ai": "old"}),
+            patch.object(web, "prepare", side_effect=RuntimeError("failed to build")),
+            patch.object(web, "compose") as compose,
+            patch.object(web, "up") as up,
+            self.assertRaisesRegex(RuntimeError, "failed to build"),
+        ):
+            web.update(c, {})
+        up.assert_not_called()
+        compose.assert_not_called()
+        self.assertEqual(c.state["web_images"], c.state["release"])
+
+    def test_container_must_match_local_image(self):
+        c = self.installed()
+        cfg = {"services": {"ai": {"image": "ref"}}}
+        labels = {
+            "org.cube.instance": c.instance,
+            "org.cube.owner": c.state["owner"],
+            "com.docker.compose.project": web.name(c),
+            "com.docker.compose.service": "ai",
+        }
+        row = {"Config": {"Labels": labels}, "State": {"Running": True}, "Image": "original"}
+        with (
+            patch.object(web, "output", side_effect=[json.dumps(cfg), "container", json.dumps([row]), "new"]),
+            self.assertRaisesRegex(ValueError, "镜像不符"),
+        ):
+            web.service_images(c)
+
     def test_instance_specific_nginx(self):
         webvars = dict(
             SITE=self.d["client_id"],

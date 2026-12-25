@@ -14,6 +14,9 @@ from main import canonical, require, write
 BASE = Path("/root/lab/pre-cache")
 UNITS = Path("/etc/systemd/system")
 NODE = Path("/etc/cube-node-uuid")
+BINDINGS = Path("/var/lib/cube-bindings")
+TELEMETRY = Path("/etc/cube-telemetry")
+TRAILER = "# toolkit-versions: "
 FIXED = [
     "cube-agent.service",
     "cube-sessions.timer",
@@ -46,7 +49,7 @@ ETC = [
 ]
 
 
-def check(ctx):
+def local_check(ctx):
     require(Path("/etc/debian_version").read_text().startswith("13."), "需要 Debian 13")
     require(ctx.config.get("cache", str(BASE)) == str(BASE), "请使用默认节点安装目录")
     if NODE.exists():
@@ -60,8 +63,77 @@ def check(ctx):
         require(not NODE.exists() and not BASE.exists(), "拒绝接管既有计算节点")
 
 
+def installed_identity(ctx):
+    for path in (NODE, BASE / "instance", BINDINGS / "instance"):
+        require(
+            path.is_file() and not path.is_symlink()
+            and path.read_text().strip() == ctx.instance,
+            "计算节点 UUID 记录缺失或不一致 " + str(path),
+        )
+    for path in (BASE / "client", TELEMETRY, BASE / "completed", BASE / "before.tgz",
+                 BASE / "watch", BASE / "stream"):
+        require(path.is_file() and not path.is_symlink(), "缺少节点安装记录 " + str(path))
+    client = (BASE / "client").read_text().strip()
+    require(
+        re.fullmatch("[a-f0-9]{64}", client) and client == TELEMETRY.read_text().strip(),
+        "安装缓存与本机节点凭据不一致",
+    )
+    return digest(BASE / "client")
+
+
+def check(ctx):
+    local_check(ctx)
+    if ctx.state.get("status") in ("running", "stopped"):
+        installed_identity(ctx)
+        api(ctx, "identity")
+
+
+def split_installer(script):
+    body, _, last = script.rstrip("\n").rpartition("\n")
+    if last.startswith(TRAILER):
+        return body.rstrip("\n"), json.loads(last[len(TRAILER):])
+    return script.rstrip("\n"), None
+
+
+def download(ctx, existing=None):
+    url = ctx.config["portal"].rstrip("/") + "/join/install.py"
+    with urllib.request.urlopen(url, timeout=30) as resp:
+        require(resp.geturl() == url, "安装器下载地址发生变化")
+        raw = resp.read()
+    sha = hashlib.sha256(raw).hexdigest()
+    script = raw.decode()
+    body, versions = split_installer(script)
+    require(versions, "请先在管理机发布含版本记录的接入包")
+    require(
+        versions == ctx.target["versions"],
+        "接入包版本与 Compute、Portal 锁不符，请先更新管理机",
+    )
+    expected = ctx.config["installer_sha256"]
+    if sha != expected:
+        # A registered node can advance its original pin without a new ticket.
+        require(
+            existing and expected == ctx.previous_config["installer_sha256"]
+            and digest(existing) == expected,
+            "安装器摘要不符，请核对门户版本",
+        )
+        if body != split_installer(existing.read_text())[0]:
+            source = (ctx.source("Compute") / "join/install.py").read_text()
+            recovery = re.search(r'^recovery = "([a-z_][a-z0-9_.-]{0,31})"$', body, re.M)
+            require(recovery, "安装器应急账号无效")
+            rendered = source.replace(
+                "https://portal-test.internal.example.org/join/",
+                ctx.config["portal"].rstrip("/") + "/join/",
+            ).replace('recovery = "user"', recovery[0])
+            require(body == rendered.rstrip("\n"), "安装器与锁定的 Compute 源码不符")
+    try:
+        compile(script, "install.py", "exec")
+    except SyntaxError as error:
+        raise ValueError("安装器语法错误") from error
+    return script, sha
+
+
 def prepare(ctx):
-    if ctx.state["status"] in ("running", "stopped") and ctx.action != "upgrade":
+    if ctx.state["status"] in ("running", "stopped"):
         return
     sp.run(["apt-get", "update"], check=True)
     sp.run(
@@ -77,14 +149,8 @@ def prepare(ctx):
         ],
         check=True,
     )
-    url = ctx.config["portal"].rstrip("/") + "/join/install.py"
-    with urllib.request.urlopen(url, timeout=30) as resp:
-        raw = resp.read()
-    require(
-        hashlib.sha256(raw).hexdigest() == ctx.config["installer_sha256"],
-        "安装器摘要不符，请核对门户版本",
-    )
-    write(ctx.data / "install.py", raw.decode())
+    script, _ = download(ctx)
+    write(ctx.data / "install.py", script)
 
 
 def api(ctx, op):
@@ -145,10 +211,7 @@ def restore_account(ctx):
 
 
 def up(ctx):
-    if ctx.state["status"] in ("running", "stopped") and ctx.action != "upgrade":
-        api(ctx, "identity")
-        lifecycle(ctx, "start")
-        return
+    require(ctx.state["status"] not in ("running", "stopped"), "已接入节点请使用更新流程")
     if not ctx.state.get("snapshot"):
         snapshot(ctx)
     cmd = [
@@ -169,23 +232,87 @@ def up(ctx):
             ctx.save()
         if ctx.state["previous_client"] == previous:
             cmd.append("--enroll")
-    if ctx.action == "upgrade":
-        require(api(ctx, "identity")["instance"] == ctx.instance, "请先在门户下发更新")
     sp.run(cmd, input=token + "\n", text=True, start_new_session=True, check=True)
-    require(NODE.read_text().strip() == ctx.instance, "节点安装未完成")
+    installed_identity(ctx)
+    require(digest(BASE / "cube-compute/join/install.py") == ctx.config["installer_sha256"],
+            "接入包与安装器版本不一致，请核对管理机发布状态")
     ctx.state.pop("attempt", None)
     ctx.state.pop("previous_client", None)
     ctx.state["files"] = {name: digest(Path("/etc") / name) for name in ETC}
     ctx.save()
 
 
+def health(ctx):
+    sp.run(["sshd", "-t"], check=True)
+    sp.run(["visudo", "-c"], check=True)
+    units = FIXED + ctx.state.get("collector_units", [])
+    system("start", *units)
+    # systemctl is-active with multiple arguments succeeds if ANY unit is active.
+    for unit in ["ssh", "sssd", *units]:
+        system("is-active", "--quiet", unit)
+
+
+def preflight(ctx, previous):
+    require(ctx.state["status"] in ("running", "stopped"), "计算节点尚未安装")
+    ctx.original_client = installed_identity(ctx)
+    current = ctx.data / "install.py"
+    require(digest(current) == ctx.previous_config["installer_sha256"], "本地安装器记录与原摘要不符")
+    script, sha = download(ctx, current)
+    old_body, old_versions = split_installer(current.read_text())
+    versions = previous.get("versions", old_versions)
+    changed = (
+        ctx.action == "upgrade"
+        or (versions is not None and versions != ctx.target["versions"])
+        or old_body != split_installer(script)[0]
+    )
+    pending = ctx.state.get("applied_installer")
+    require(not pending or pending == sha, "请先完成上一次更新的健康检查")
+    if changed and not pending:
+        for name in ETC:
+            require(digest(Path("/etc") / name) == ctx.state["files"][name],
+                    "登录配置已修改，请先核对 " + name)
+    ctx.pending_installer = script, sha, changed
+
+
+def unchanged(ctx):
+    require(not ctx.state.get("applied_installer"), "有未完成的更新，请恢复更新目标并复核")
+    health(ctx)
+
+
+def update(ctx, previous):
+    script, sha, changed = ctx.pending_installer
+    current = ctx.data / "install.py"
+    require(installed_identity(ctx) == ctx.original_client, "节点凭据已变化")
+    if changed and ctx.state.get("applied_installer") != sha:
+        candidate = ctx.data / "update.py"
+        write(candidate, script)
+        print("使用原节点身份更新，请确认门户已进入维护并下发更新", flush=True)
+        sp.run(
+            ["/usr/bin/python3", "-I", candidate, "--instance", ctx.instance],
+            stdin=sp.DEVNULL, start_new_session=True, check=True,
+        )
+        require(installed_identity(ctx) == ctx.original_client, "更新后节点凭据发生变化")
+        require(digest(BASE / "cube-compute/join/install.py") == sha,
+                "接入包与安装器版本不一致，请核对管理机发布状态")
+        ctx.state["files"] = {name: digest(Path("/etc") / name) for name in ETC}
+        ctx.state["applied_installer"] = sha
+        ctx.save()
+        candidate.unlink()
+    health(ctx)
+    write(current, script)
+    ctx.config["installer_sha256"] = sha
+    ctx.state.pop("applied_installer", None)
+
+
 def backup_paths(ctx):
     return [
         BASE,
         NODE,
-        Path("/var/lib/cube-bindings"),
+        BINDINGS,
+        Path("/etc/cube-node"),
+        *[Path("/etc") / name for name in ETC],
         Path("/etc/cube-push"),
-        Path("/etc/cube-telemetry"),
+        TELEMETRY,
     ]
 
 
@@ -194,7 +321,7 @@ def system(*args):
 
 
 def lifecycle(ctx, action):
-    check(ctx)
+    local_check(ctx)
     require(NODE.read_text().strip() == ctx.instance, "节点身份不一致")
     units = FIXED + ctx.state.get("collector_units", [])
     if action == "logs":
@@ -249,7 +376,7 @@ def lifecycle(ctx, action):
 
 
 def collect(ctx):
-    check(ctx)
+    local_check(ctx)
     response = api(ctx, "collectors")
     sources = response["collectors"]
     active = ctx.state.get("collector_units", [])

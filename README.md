@@ -58,13 +58,13 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 
 ## 选择发行版本
 
-首个候选版为 `v0.1.0-rc.1`。每个发行标签固定一套脚本、源码提交和镜像锁。根目录的 `version` 随 Git 标签切换，`config.yaml` 的 `version: 1` 仅描述配置格式。请勿手动改动版本文件来升级。
+当前候选版为 `v0.1.0-rc.2`，更新了 BMC 外网授权默认值和统一退出服务的目录初始化。业务镜像沿用首个候选版的摘要。每个发行标签固定一套脚本、源码提交和镜像锁。根目录的 `version` 随 Git 标签切换，`config.yaml` 的 `version: 1` 仅描述配置格式。请勿手动改动版本文件来升级。
 
 在可信的独立 Toolkit Git 目录中，以 root 运行以下命令。目标机需要 Git、Python 3 和 `gpgv`。新管理机可先选择版本，再执行 `bin/init` 和编辑配置。已有实例保留原配置和运行目录。
 
 ```bash
 bin/version
-bin/select-version v0.1.0-rc.1
+bin/select-version v0.1.0-rc.2
 ```
 
 也可把参数换成 `latest` 选择最新版本（含候选版），或用 `stable` 仅选择正式版。没有匹配标签就停止。版本按主、次、补丁和候选序号的数值排序，同号正式版优先。建议先在管理机确定完整标签，再在其他实例选择相同标签。

@@ -21,6 +21,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import release
+import distribution
 
 STORE = Path("/var/lib/cube")
 WEB = ("usage", "ai", "overleaf")
@@ -288,6 +289,13 @@ class Context:
                 require(existing, "请先完成首次安装")
             if op == "build":
                 self.config["build"] = True
+            selected = distribution.identity(self.root)
+            print("当前目标", distribution.describe(selected), flush=True)
+            installed = s.get("distribution")
+            if installed:
+                print("上次成功应用", distribution.describe(installed), flush=True)
+                require(distribution.order(selected["version"]) >= distribution.order(installed["version"]),
+                        "在役实例不支持直接降级，请按恢复指南处理")
             previous = s.get("applied", {})
             self.target = release.target(self)
             m.check(self)
@@ -309,7 +317,7 @@ class Context:
                         m.unchanged(self)
                     else:
                         self.lifecycle("start")
-                    s["status"] = "running"
+                    s.update(status="running", distribution=selected)
                     self.save()
                     return
                 require(not self.config.get("token"), "已有实例更新不接受新的注册令牌")
@@ -318,7 +326,7 @@ class Context:
                 before = copy.deepcopy(s.get("release", {}))
                 if getattr(self, "config_only", False):
                     m.reconfigure(self, previous)
-                    s.update(installed_config=release.config(self), applied=self.target)
+                    s.update(installed_config=release.config(self), applied=self.target, distribution=selected)
                     self.save()
                     print("配置更新完成")
                     return
@@ -348,6 +356,8 @@ class Context:
                 # Restoration uses the retained binaries. Do not pretend a new release ran.
                 applied = previous
                 print("原管理实例已恢复，再执行 bin/up 检查待升级版本")
+            else:
+                s["distribution"] = selected
             s.update(status="running", release=self.images, applied=applied,
                      installed_config=release.config(self))
         else:
@@ -371,6 +381,7 @@ class Context:
                 self.images = s["previous"]
                 m.up(self)
                 s.pop("applied", None)
+                s.pop("distribution", None)
                 s.update(status="running", previous=s["release"], release=self.images)
             else:
                 require(

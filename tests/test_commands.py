@@ -25,6 +25,7 @@ class CommandTest(unittest.TestCase):
             (main.ROOT / "images.lock").read_bytes()
         )
         (self.root / "versions.lock").write_bytes((main.ROOT / "versions.lock").read_bytes())
+        (self.root / "version").write_bytes((main.ROOT / "version").read_bytes())
         self.config = dict(
             kind="usage",
             version=1,

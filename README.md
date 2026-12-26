@@ -58,13 +58,15 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 
 ## 选择发行版本
 
-首个正式版为 `v0.1.0`。公网反代模板已修复原生管理后台跳转携带回源端口的问题。已有站点需按 [Portal 公网反代说明](https://github.com/adm-cube-infra/Portal/blob/main/Deploy.md#公网反代与发布)更新 Nginx 公网站点并重载。业务镜像沿用经过验收的原始摘要。每个发行标签固定一套脚本、源码提交和镜像锁。根目录的 `version` 随 Git 标签切换，`config.yaml` 的 `version: 1` 仅描述配置格式。请勿手动改动版本文件来升级。
+当前候选版为 `v0.1.0-rc.3`，支持将 Overleaf 独立管理员迁入本站的 Cube ID 授权。请同时更新管理端和 Overleaf 关联服务。旧测试发行及其标签已撤下，正式发布待实际部署后确认。当前 `stable` 没有可选版本。已记录旧 `v0.1.0` 的实验机不能原地降级到候选版，请使用全新实验机。
+
+公网反代模板已修复原生管理后台跳转携带回源端口的问题。已有站点需按 [Portal 公网反代说明](https://github.com/adm-cube-infra/Portal/blob/main/Deploy.md#公网反代与发布)更新 Nginx 公网站点并重载。业务镜像沿用经过验收的原始摘要。每个发行标签固定一套脚本、源码提交和镜像锁。根目录的 `version` 随 Git 标签切换，`config.yaml` 的 `version: 1` 仅描述配置格式。请勿手动改动版本文件来升级。
 
 在可信的独立 Toolkit Git 目录中，以 root 运行以下命令。目标机需要 Git、Python 3 和 `gpgv`。新管理机可先选择版本，再执行 `bin/init` 和编辑配置。已有实例保留原配置和运行目录。
 
 ```bash
 bin/version
-bin/select-version v0.1.0
+bin/select-version v0.1.0-rc.3
 ```
 
 也可把参数换成 `latest` 选择最新版本（含候选版），或用 `stable` 仅选择正式版。没有匹配标签就停止。版本按主、次、补丁和候选序号的数值排序，同号正式版优先。建议先在管理机确定完整标签，再在其他实例选择相同标签。

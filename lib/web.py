@@ -26,6 +26,7 @@ import yaml
 from container_logs import logging_config
 
 import host_identity
+import leaf
 
 SERVICE = {"ai": "ai", "overleaf": "sharelatex", "usage": "web"}
 MONGO = "mongo:8.0@sha256:409c6c0c62512e19f2b24460e17d5114ed147d555ef4b782d72c902cb816c81c"
@@ -63,12 +64,14 @@ def output(*args, **kw):
 def put(path, value, mode=0o600, gid=None):
     path.parent.mkdir(exist_ok=True, parents=True, mode=0o700)
     require(path.resolve() == path and not path.is_symlink(), f"拒绝链接路径 {path}")
-    if path.exists() and path.read_text() == value:
+    if isinstance(value, str):
+        value = value.encode()
+    if path.exists() and path.read_bytes() == value:
         path.chmod(mode)
         if gid is not None:
             os.chown(path, 0, gid)
         return
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as f:
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="wb", delete=False) as f:
         f.write(value)
         if gid is not None:
             os.fchown(f.fileno(), 0, gid)
@@ -126,10 +129,25 @@ def container(ctx, service):
 
 
 def compose(ctx, *args, **kw):
+    if leaf.active(ctx):
+        return run(*leaf.command(ctx, *args), cwd=leaf.root(ctx), **kw)
     return run("docker", "compose", *args, cwd=project(ctx), **kw)
 
 
+def compose_output(ctx, *args):
+    if leaf.active(ctx):
+        return output(*leaf.command(ctx, *args), cwd=leaf.root(ctx))
+    return output("docker", "compose", *args, cwd=project(ctx))
+
+
 def check_config(ctx):
+    if ctx.kind == "overleaf":
+        require(type(ctx.config.get("http3", False)) is bool, "http3 必须为布尔值")
+        if ctx.config.get("http3") and shutil.which("nginx"):
+            require("--with-http_v3_module" in output("nginx", "-V", stderr=subprocess.STDOUT),
+                    "当前 Nginx 不支持 HTTP/3，请关闭 http3 或安装支持 QUIC 的版本")
+        require(type(ctx.config.get("sandboxed_compiles", False)) is bool,
+                "sandboxed_compiles 必须为布尔值")
     uri = urlsplit(ctx.config["portal"])
     require(
         uri.scheme == "https"
@@ -326,6 +344,7 @@ def prepare(ctx):
     if ctx.kind != "usage":
         refs["bindings"] = image(ctx, "bindings", edge / "binding-site")
     if ctx.kind == "overleaf":
+        ctx.source(leaf.REPO)
         with tempfile.TemporaryDirectory() as tmp:
             if build:
                 run(
@@ -435,6 +454,8 @@ def render_app(ctx, info, d):
             environment={"CUBE_CONFIG": "/etc/cube-ai.yaml"},
         )
     else:
+        leaf.install(ctx, put, run)
+        storage = leaf.root(ctx) / "data"
         mongo = secret(app / "mongo-app")
         root = secret(app / "mongo-root", 0o444)
         require(mongo != root)
@@ -453,8 +474,8 @@ def render_app(ctx, info, d):
         services["mongo"] = service(
             MONGO,
             [
-                f"{ctx.data}/mongo:/data/db",
-                f"{ctx.data}/mongo-config:/data/configdb",
+                f"{storage}/mongo:/data/db",
+                f"{storage}/mongo-config:/data/configdb",
                 "./mongo-key:/mongo-key:ro",
                 "./mongo-root:/mongo-root:ro",
                 "./mongo-app:/mongo-app:ro",
@@ -474,8 +495,8 @@ def render_app(ctx, info, d):
         )
         services["redis"] = service(
             REDIS,
-            [f"{ctx.data}/redis:/data", "./redis.conf:/redis.conf:ro"],
-            command=["redis-server", "/redis.conf"],
+            ["./redis.conf:/redis.conf:ro"],
+            command=["redis-server", "/redis.conf", "--appendonly", "no" if web.get("legacy_rdb") else "yes"],
         )
         hostname = d["CUBE_INTERNAL_HOST"]
         extra_hosts[hostname] = web["ip"]
@@ -510,38 +531,25 @@ def render_app(ctx, info, d):
             GIT_BRIDGE_HOST="git-bridge",
             GIT_BRIDGE_PORT=8000,
         )
-        put(app / "variables.env", "".join(f"{k}={v}\n" for k, v in env.items()))
-        volumes.append(f"{ctx.data}/overleaf:/var/lib/overleaf")
-        services["sharelatex"] = service(
-            refs["ayakaleaf"],
-            volumes,
-            ports["port"],
-            80,
-            extra_hosts=extra_hosts,
-            env_file=["variables.env"],
-            depends_on=["mongo", "redis"],
-            environment=dict(
-                **db_env,
-                V1_HISTORY_URL="http://sharelatex:3100/api",
-                OVERLEAF_BEHIND_PROXY="true",
-                OVERLEAF_SECURE_COOKIE="true",
-                NODE_EXTRA_CA_CERTS="/cube.crt",
-            ),
+        local_env = (leaf.root(ctx) / "config/variables.env").read_text()
+        if not re.search(r"(?m)^[ \t]*(?:export[ \t]+)?OVERLEAF_HEADER_IMAGE_URL[ \t]*=", local_env):
+            env["OVERLEAF_HEADER_IMAGE_URL"] = "/logo"
+        # Base mounts, ports, Git Bridge and optional sandbox wiring come from
+        # the pinned native Toolkit. Keep Cube settings above user env_file.
+        services["sharelatex"] = dict(
+            image=refs["ayakaleaf"], volumes=volumes, extra_hosts=extra_hosts,
+            environment=dict(**env, **db_env, OVERLEAF_BEHIND_PROXY="true",
+                             OVERLEAF_SECURE_COOKIE="true", NODE_EXTRA_CA_CERTS="/cube.crt"),
         )
-        services["git-bridge"] = service(
-            refs["git-bridge"],
-            [f"{ctx.data}/git:/data"],
-            user="root",
-            command=["/server-pro-start.sh"],
-            environment=dict(
-                GIT_BRIDGE_API_BASE_URL="http://sharelatex:3000/api/v0",
-                GIT_BRIDGE_OAUTH2_SERVER="http://sharelatex",
-                GIT_BRIDGE_POSTBACK_BASE_URL="http://git-bridge:8000",
-                GIT_BRIDGE_ROOT_DIR="/data",
-                GIT_BRIDGE_JVM_ARGS="-Xms32m -Xmx384m -XX:+ExitOnOutOfMemoryError",
-                GIT_BRIDGE_USER_PASSWORD_ENABLED="false",
-            ),
+        services["git-bridge"] = dict(
+            image=refs["git-bridge"],
+            environment={"GIT_BRIDGE_USER_PASSWORD_ENABLED": "false",
+                         "GIT_BRIDGE_JVM_ARGS": "-Xms32m -Xmx384m -XX:+ExitOnOutOfMemoryError"},
         )
+        for entry in services.values():
+            entry["restart"] = "unless-stopped"
+            if "volumes" in entry:
+                entry["volumes"] = [str(app / v[2:]) if v.startswith("./") else v for v in entry["volumes"]]
     write_compose(ctx, services)
 
 
@@ -557,7 +565,9 @@ def write_compose(ctx, services):
             "default": {"labels": {"org.cube.instance": ctx.instance, "org.cube.owner": ctx.state["owner"]}}
         },
     )
-    put(project(ctx) / "compose.yaml", yaml.safe_dump(data, sort_keys=False))
+    dest = (leaf.root(ctx) / "config/docker-compose.override.yml" if leaf.active(ctx)
+            else project(ctx) / "compose.yaml")
+    put(dest, yaml.safe_dump(data, sort_keys=False))
 
 
 def render_usage(ctx, info, d):
@@ -669,7 +679,15 @@ def manifest(ctx):
     )
 
 
+def public_files(ctx):
+    if ctx.kind == "overleaf":
+        return (NGINX / (name(ctx) + "-logo.png"),)
+    return ()
+
+
 def files(ctx):
+    if leaf.active(ctx):
+        return list(leaf.managed(ctx))
     p = project(ctx)
     return [
         p / f
@@ -721,6 +739,13 @@ def reconcile_retired_mounts(ctx, web, path):
 def verify(ctx):
     """Check actual mounts, even after remove and before final purge."""
     web = ctx.state.get("web", {})
+    if leaf.active(ctx):
+        folder = leaf.root(ctx)
+        env = folder / "config/variables.env"
+        require(env.resolve() == env and env.is_file() and env.stat().st_nlink == 1,
+                "内层 variables.env 缺失或路径异常")
+        require(not any(os.path.lexists(folder / path) for path in (".env", "lib/.env", "config/.env")),
+                "内层 Toolkit 不支持额外 .env")
     p = project(ctx)
     unmanaged = ["compose.override.yml", "docker-compose.override.yml", "docker-compose.override.yaml"]
     if ctx.kind != "usage":
@@ -736,7 +761,7 @@ def verify(ctx):
         require(actual == saved, "部署文件已更改 " + path)
     if web:
         require(re.fullmatch(ctx.kind + "[a-f0-9]{20}", web["site"]))
-        for path in manifest(ctx):
+        for path in (*manifest(ctx), *public_files(ctx)):
             if str(path) in web.get("system", {}) and str(path) in web.get("hashes", {}):
                 require(digest(path) == web["hashes"][str(path)], "系统集成配置已修改 " + str(path))
             if path.exists() or path.is_symlink():
@@ -853,7 +878,8 @@ def allocate(ctx, d):
     paths = {
         "ai": ["sqlite"],
         "usage": ["mysql", "unified", "cluster"],
-        "overleaf": ["mongo", "mongo-config", "git", "redis", "overleaf"],
+        "overleaf": [leaf.FOLDER, leaf.FOLDER + "/data",
+                     *(leaf.FOLDER + "/data/" + k for k in leaf.DIRS)],
     }[ctx.kind]
     for folder in ["app", *paths]:
         path = ctx.data / folder
@@ -1028,6 +1054,65 @@ def wait_for(test, timeout):
     raise RuntimeError("等待 Web 组件就绪超时")
 
 
+QUIC_FALLBACK = """# Cube Toolkit UDP listener shared by HTTP/3 sites.
+server {
+    listen 443 quic reuseport default_server;
+    ssl_reject_handshake on;
+    return 421;
+}
+"""
+
+
+def reload_nginx(ctx):
+    # QUIC connections need worker affinity. Set reuseport only once per socket,
+    # even when several independently upgraded instances share UDP 443.
+    shared = NGINX / "00-cube-toolkit-quic.conf"
+    change = False
+    if ctx.kind == "overleaf":
+        present = os.path.lexists(shared)
+        if present:
+            require(shared.resolve() == shared and shared.is_file() and shared.read_text() == QUIC_FALLBACK,
+                    "共享 QUIC 文件不属于 Toolkit")
+        needed = any("listen 443 quic;" in path.read_text()
+                     for path in NGINX.glob("cube-????????-????-????-????-????????????.conf")
+                     if path.is_file() and not path.is_symlink())
+        change = present != needed
+        if change:
+            if needed:
+                put(shared, QUIC_FALLBACK, 0o644)
+            else:
+                shared.unlink()
+    try:
+        run("nginx", "-t")
+        run("systemctl", "reload", "nginx")
+    except Exception:
+        if change:
+            if present:
+                put(shared, QUIC_FALLBACK, 0o644)
+            else:
+                shared.unlink()
+        raise
+
+
+def site_config(ctx, values):
+    extra = ""
+    timeouts = ""
+    limit = "32m"
+    if ctx.kind == "usage":
+        extra = template("usage.inc", **values)
+    elif ctx.kind == "overleaf":
+        limit = "100m"
+        timeouts = "\n        ".join(("proxy_connect_timeout 60s;", "proxy_send_timeout 900s;",
+                                      "proxy_read_timeout 900s;", "send_timeout 900s;"))
+        quic = alt = ""
+        if ctx.config.get("http3"):
+            alt = """add_header Alt-Svc 'h3=":443"; ma=86400' always;"""
+            quic = "listen 443 quic;\n    http3 on;\n    " + alt
+        extra = template("../overleaf/proxy.inc", LOGO=public_files(ctx)[0], QUIC=quic,
+                         ALTSVC=alt, TIMEOUTS=timeouts, **values)
+    return template("site.conf", EXTRA=extra, LIMIT=limit, TIMEOUTS=timeouts, **values)
+
+
 def proxy(ctx, info):
     web = ctx.state["web"]
     site = web["site"]
@@ -1044,8 +1129,7 @@ def proxy(ctx, info):
         BINDINGS=ports.get("bindings", ports["port"]),
         EDGE=ports["edge"],
     )
-    extra = {"usage": "usage.inc", "overleaf": "git.inc"}.get(ctx.kind)
-    text = template("site.conf", EXTRA=template(extra, **values) if extra else "", **values)
+    text = site_config(ctx, values)
     if ctx.kind == "overleaf":
         subnet = output(
             "docker",
@@ -1073,12 +1157,13 @@ def proxy(ctx, info):
             not re.search(r"(?m)^\s*server_name\s+[^;]*\b" + re.escape(web["host"]) + r"\s*;", config),
             "Nginx 已配置同名站点",
         )
+    if ctx.kind == "overleaf":
+        system_file(ctx, public_files(ctx)[0], leaf.logo(ctx.data, ctx.root), 0o644)
     system_file(ctx, path, text, 0o600)
     try:
         for dest, content in missing.items():
             put(dest, content, 0o644)
-        run("nginx", "-t")
-        run("systemctl", "reload", "nginx")
+        reload_nginx(ctx)
     except Exception:
         for dest in missing:
             dest.unlink(missing_ok=True)
@@ -1183,7 +1268,7 @@ def healthy(ctx, d):
 
 def remember(ctx, previous_images=None):
     web = ctx.state["web"]
-    config = json.loads(output("docker", "compose", "config", "--format", "json", cwd=project(ctx)))
+    config = json.loads(compose_output(ctx, "config", "--format", "json"))
     require(config["name"] == name(ctx))
     web["mounts"] = {}
     for key, service_cfg in config["services"].items():
@@ -1236,11 +1321,11 @@ def deployed(ctx):
 
 def service_images(ctx, *, running=True):
     """Require every expected service, including Git Bridge, to use its local image."""
-    services = json.loads(output("docker", "compose", "config", "--format", "json", cwd=project(ctx)))[
+    services = json.loads(compose_output(ctx, "config", "--format", "json"))[
         "services"
     ]
     require(services.keys() == ctx.state["web"]["mounts"].keys(), "服务清单不符")
-    ids = output("docker", "compose", "ps", "--all", "-q", cwd=project(ctx)).split()
+    ids = compose_output(ctx, "ps", "--all", "-q").split()
     require(len(ids) == len(services), "Web 容器不完整")
     images = {}
     for row in json.loads(output("docker", "inspect", *ids)):
@@ -1268,7 +1353,7 @@ def live_scripts(ctx):
 def deployment_files(ctx):
     """Only configuration and generated code. Never snapshot database or receiver state here."""
     base, _, script, unit, site = manifest(ctx)
-    paths = {script, unit, site, *files(ctx)}
+    paths = {script, unit, site, *files(ctx), *public_files(ctx)}
     paths.update(base / k for k in (
         "config", "app-path", "id-host", "web-container", "site_keys.py", "mysql_tls.py",
         "status-path", "status.inc", "authority",
@@ -1313,8 +1398,7 @@ def restore_deployment(ctx, snapshot, images, d):
     run("systemctl", "daemon-reload")
     unit = manifest(ctx)[3].name
     run("systemctl", "restart", unit)
-    run("nginx", "-t")
-    run("systemctl", "reload", "nginx")
+    reload_nginx(ctx)
     # Reopen file bind mounts even if the restored image reference did not change.
     compose(ctx, "up", "-d", "--no-build", "--pull", "never", "--force-recreate")
     wait_for(lambda: healthy(ctx, d), 240)
@@ -1325,11 +1409,44 @@ def restore_deployment(ctx, snapshot, images, d):
         lifecycle(ctx, "stop")
 
 
+def nest_existing(ctx, moved):
+    """Move a stopped pre-nesting instance on the same filesystem."""
+    web = ctx.state["web"]
+    folder = leaf.root(ctx)
+    require(ctx.state["status"] == "stopped", "首次切换内层 Toolkit 请先 bin/backup、bin/stop")
+    require(not os.path.lexists(folder), "拒绝接管已有内层目录")
+    require(not output("docker", "ps", "-q", "--filter", "label=com.docker.compose.project=" + name(ctx)))
+    compose(ctx, "down")
+    storage = folder / "data"
+    storage.mkdir(parents=True)
+    for path in (folder, storage):
+        web["dirs"][str(path)] = stamp(path)
+    for k in leaf.DIRS:
+        src = ctx.data / ("git" if k == "git-bridge" else k)
+        dst = storage / k
+        require(stamp(src) == web["dirs"][str(src)])
+        src.rename(dst)
+        moved.append((src, dst))
+        web["dirs"][str(dst)] = web["dirs"].pop(str(src))
+    web["legacy_rdb"] = True
+
+
 def update(ctx, previous):
     info, d = deployed(ctx)
     verify(ctx)
+    migrating = ctx.kind == "overleaf" and not leaf.active(ctx)
+    if migrating:
+        require(ctx.state["status"] == "stopped", "首次切换内层 Toolkit 请先 bin/backup、bin/stop")
+        require(not os.path.lexists(leaf.root(ctx)), "拒绝接管已有内层目录")
     images = service_images(ctx, running=ctx.state["status"] == "running")
     snapshot = deployment_files(ctx)
+    if leaf.active(ctx):
+        prior = project(ctx) / "leaf-applied.env"
+        if prior.exists() and ctx.state.get("applied"):
+            require(digest(prior) == ctx.state["applied"]["files"]["variables.env"],
+                    "上次生效的内层配置副本不符")
+            env = leaf.root(ctx) / "config/variables.env"
+            snapshot[env] = snapshot[prior] = (prior.read_bytes(), 0o600, 0, 0)
     old = copy.deepcopy(ctx.state)
     # A previous standalone prepare may already have staged different images.
     release = old["release"]
@@ -1340,10 +1457,27 @@ def update(ctx, previous):
         ctx.state.update(old)
         ctx.save()
         raise
+    moved = []
     try:
+        if migrating:
+            nest_existing(ctx, moved)
         up(ctx, existing=(info, d), previous_images=images)
         service_images(ctx)
     except Exception as failure:
+        if not migrating and leaf.active(ctx):
+            env = leaf.root(ctx) / "config/variables.env"
+            if env in snapshot and env.read_bytes() != snapshot[env][0]:
+                put(ctx.runtime / "failed-variables.env", env.read_text())
+        if migrating and leaf.root(ctx).exists():
+            if leaf.active(ctx) and (leaf.root(ctx) / "config/docker-compose.override.yml").exists():
+                compose(ctx, "down", "--timeout", "60")
+            for src, dst in reversed(moved):
+                dst.rename(src)
+            leaf.root(ctx).rename(ctx.runtime / ("failed-leaf-" + secrets.token_hex(6)))
+        for resource in public_files(ctx):
+            if resource not in snapshot and str(resource) in ctx.state["web"]["system"]:
+                require(stamp(resource) == ctx.state["web"]["system"][str(resource)])
+                resource.unlink()
         ctx.state.update(old)
         ctx.images = release
         try:
@@ -1353,6 +1487,9 @@ def update(ctx, previous):
             ctx.save()
             raise RuntimeError("Web 升级失败，自动恢复未通过核验。请核对冷备份和数据库兼容性") from recovery
         raise RuntimeError("Web 升级失败，已恢复并核验原配置和镜像。数据库写入未回退") from failure
+    if migrating:
+        (project(ctx) / "compose.yaml").unlink(missing_ok=True)
+        (project(ctx) / "variables.env").unlink(missing_ok=True)
     ctx.state.pop("web_recovery_required", None)
     if ctx.kind == "usage":
         print("Usage 升级保留原采集范围。若门户来源有变化，请再次执行 bin/up 同步")
@@ -1483,6 +1620,8 @@ def up(ctx, *, existing=None, previous_images=None, sources=None):
         if ticket:
             api(ctx, "sources-applied", receipt=info["receipt"], ticket=ticket)
             web.pop("sources_pending", None)
+        if leaf.active(ctx):
+            put(project(ctx) / "leaf-applied.env", (leaf.root(ctx) / "config/variables.env").read_text())
         if not info.get("confirmed"):
             stage = "receipt"
             args = dict(
@@ -1570,8 +1709,7 @@ def uninstall(ctx, info):
         site_conf.unlink()
         del web["system"][str(site_conf)]
         ctx.save()
-    run("nginx", "-t")
-    run("systemctl", "reload", "nginx")
+    reload_nginx(ctx)
     if str(unit) in web["system"]:
         run("systemctl", "disable", "--now", unit.name)
     compose(ctx, "down", "--timeout", "60")
@@ -1588,7 +1726,7 @@ def uninstall(ctx, info):
             run("userdel", username)
         del web["users"][username]
         ctx.save()
-    for path in (script, unit, state, base):
+    for path in (script, unit, state, base, *public_files(ctx)):
         if str(path) not in web["system"]:
             continue
         require(stamp(path) == web["system"][str(path)])
@@ -1629,7 +1767,10 @@ def lifecycle(ctx, action):
             ).stdout.strip(),
         )
     elif action == "logs":
-        compose(ctx, "logs", "--tail", "100")
+        if leaf.active(ctx):
+            compose(ctx, "logs", "-n", "100", "web", "clsi")
+        else:
+            compose(ctx, "logs", "--tail", "100")
         run("journalctl", "-u", unit, "-n", "50", "--no-pager")
     elif action in ("stop", "restart", "start"):
         require(not ctx.state["web"].get("removing"), "请先完成移除")
@@ -1647,6 +1788,11 @@ def lifecycle(ctx, action):
 
 
 def backup_paths(ctx):
+    if leaf.active(ctx):
+        require(hashlib.sha256(leaf.logo(ctx.data, ctx.root)).hexdigest() ==
+                ctx.state["applied"]["files"].get("logo.png"), "Logo 尚未生效，请先执行 bin/up")
+        require(digest(leaf.root(ctx) / "config/variables.env") == ctx.state["applied"]["files"]["variables.env"],
+                "内层配置尚未生效，请先执行 bin/up")
     verify(ctx)
     base, state, *_ = manifest(ctx)
     require(not ctx.state["web"].get("sources_pending"), "请先完成采集来源同步")
@@ -1687,7 +1833,7 @@ def restore_check(ctx, old_root, system):
                 require(staged.is_dir() and staged.resolve() == staged)
             else:
                 require(digest(staged) == expected, "Web 配置或凭据不符 " + str(relative))
-    for path in manifest(ctx):
+    for path in (*manifest(ctx), *public_files(ctx)):
         require(path.resolve() == path and not path.exists(), "Web 系统路径已有内容 " + str(path))
     for user, record in web["users"].items():
         require(re.fullmatch(r"(?:ce-[a-f0-9]{20}|cu[a-f0-9]{16}c[1-9][0-9]{0,2})", user))

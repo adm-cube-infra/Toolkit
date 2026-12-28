@@ -109,12 +109,24 @@ class WebTests(unittest.TestCase):
     def test_persistent_application_credentials(self):
         for kind in ("ai", "overleaf"):
             self.update(kind)
+            if kind == "overleaf":
+                source = self.tmp / "native"
+                (source / "lib/config-seed").mkdir(parents=True)
+                (source / "lib/config-seed/version").write_text("6.3.4\n")
+                (source / "bin").mkdir()
+                for f in ("README.md", "LICENSE", "Deploy.md"):
+                    (source / f).touch()
+                self.ctx.source = Mock(return_value=source)
+                folder = web.leaf.root(self.ctx) / "config"
+                folder.mkdir(parents=True)
+                (folder / "variables.env").write_text("OVERLEAF_APP_NAME=Test\n")
             web.render_app(self.ctx, self.info, self.d)
             project = web.project(self.ctx)
             key = (project / "instance_key").read_text()
-            raw = (project / "compose.yaml").read_text()
+            spec = folder / "docker-compose.override.yml" if kind == "overleaf" else project / "compose.yaml"
+            raw = spec.read_text()
             web.render_app(self.ctx, self.info, self.d)
-            self.assertEqual(raw, (project / "compose.yaml").read_text())
+            self.assertEqual(raw, spec.read_text())
             self.assertEqual(key, (project / "instance_key").read_text())
             cfg = yaml.safe_load(raw)
             self.assertEqual(cfg["name"], "cube-" + self.ctx.instance)
@@ -125,6 +137,13 @@ class WebTests(unittest.TestCase):
                 self.assertTrue(all(p.startswith("127.0.0.1:") for p in service.get("ports", [])))
             if kind == "overleaf":
                 data = cfg["services"]
+                self.assertEqual((folder / "variables.env").read_text(), "OVERLEAF_APP_NAME=Test\n")
+                self.assertEqual(data["sharelatex"]["environment"]["EXTERNAL_AUTH"], "oidc")
+                self.assertEqual(data["redis"]["command"][-2:], ["--appendonly", "yes"])
+                self.assertIn("SIBLING_CONTAINERS_ENABLED=false", (folder / "overleaf.rc").read_text())
+                self.ctx.config["sandboxed_compiles"] = True
+                web.render_app(self.ctx, self.info, self.d)
+                self.assertIn("SIBLING_CONTAINERS_ENABLED=true", (folder / "overleaf.rc").read_text())
                 self.assertNotIn("ports", data["mongo"])
                 self.assertNotIn("ports", data["redis"])
                 self.assertEqual(
@@ -495,11 +514,38 @@ class WebTests(unittest.TestCase):
             BINDINGS=3100,
             EDGE=3200,
         )
-        site = web.template("site.conf", EXTRA="", **webvars)
+        site = web.site_config(self.ctx, webvars)
         self.assertIn("https://127.0.0.1:3200/snapshot", site)
         self.assertIn("allow 192.0.2.1;", site)
         self.assertIn("http://127.0.0.1:3100", site)
         self.assertNotIn("@", site)
+        self.assertIn("client_max_body_size 32m;", site)
+        self.assertNotIn("http2 on;", site)
+        self.assertNotIn("/logo", site)
+
+    def test_leaf_routing_and_http3(self):
+        self.update("overleaf")
+        values = dict(SITE=self.d["client_id"], IP="192.0.2.10", HOST="leaf.example.org",
+                      MGMT="192.0.2.11", CERT="/crt", KEY="/key", PORT=1234, EDGE=2345, BINDINGS=3456)
+        site = web.site_config(self.ctx, values)
+        self.assertIn("http2 on;", site)
+        self.assertNotIn("quic", site)
+        self.assertNotIn("Alt-Svc", site)
+        self.assertIn("location = /logo", site)
+        self.assertIn(self.ctx.instance + "-logo.png;", site)
+        for size in ("100m", "256m", "16m", "64k"):
+            self.assertIn("client_max_body_size " + size + ";", site)
+        for key in ("proxy_read_timeout", "proxy_send_timeout", "send_timeout"):
+            self.assertEqual(site.count(" " + key + " 900s;"), 2)
+        self.ctx.config["http3"] = True
+        site = web.site_config(self.ctx, values)
+        self.assertIn("listen 443 quic;", site)
+        self.assertIn("http3 on;", site)
+        self.assertIn('Alt-Svc \'h3=":443"', site)
+        self.assertNotIn("@", site)
+        self.ctx.config["http3"] = "false"
+        with self.assertRaisesRegex(ValueError, "http3"):
+            web.check_config(self.ctx)
 
 
 class StreamCleanupTests(unittest.TestCase):

@@ -72,6 +72,8 @@ docker inspect --format '{{json .HostConfig.LogConfig}}' "$container"
 
 ## 选择发行版本
 
+Overleaf 使用锁定的 [Ayakaleaf-toolkit](https://github.com/adm-cube-infra/Ayakaleaf-toolkit)，内层目录为 `data/ayakaleaf-toolkit/`。从原平铺布局升级时，先在**旧版本**执行 `bin/backup`、`bin/stop`，再切换外层版本。详见[内层配置、Logo 和 HTTP/3](Web.md#overleaf-的内层-toolkit)。
+
 当前候选版为 `v0.1.0-rc.7`。升级前安排维护窗口，按恢复指南手动冷备。建议顺序如下。
 
 1. 在每份 Toolkit 目录中选择同一候选版。管理端先执行 `bin/plan`、`bin/up`，检查认证和门户。

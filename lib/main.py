@@ -171,7 +171,7 @@ class Context:
             )
         }
         _, rev = versions[name]
-        require(re.fullmatch("[a-f0-9]{40}", rev) and name.isalpha(), "组件锁无效")
+        require(re.fullmatch("[a-f0-9]{40}", rev) and (name.isalpha() or name == "Ayakaleaf-toolkit"), "组件锁无效")
         dst = self.runtime / "src" / name
         require(dst.resolve() == dst, "源码目录含链接")
         if (dst / ".git").exists():
@@ -332,8 +332,8 @@ class Context:
                 require(yaml.safe_load(self.file.read_text()) == original, "执行期间配置文件已变化，已保留手工修改")
                 write(self.file, yaml.safe_dump(self.config, allow_unicode=True, sort_keys=False))
             applied = self.target
-            if self.kind == "compute":
-                # The installer digest advances only after verified delivery.
+            if self.kind in ("compute", "overleaf"):
+                # Includes the native variables.env created on first installation.
                 applied = release.target(self)
             if self.kind == "management" and s.get("status") == "removed":
                 # Restoration uses the retained binaries. Do not pretend a new release ran.

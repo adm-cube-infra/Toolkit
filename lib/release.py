@@ -1,5 +1,6 @@
 """Release selection is per instance. Never use an unrelated application's pin."""
 import hashlib
+import leaf
 import json
 import re
 from pathlib import Path
@@ -36,6 +37,8 @@ def target(ctx):
         active.remove("BMC")
     if kind in ("ai", "overleaf") and not cfg.get("build"):
         active = ["Portal"]
+    if kind == "overleaf":
+        active.append(leaf.REPO)
     refs = pins(ctx.root)
     files = {}
     for section in (() if kind == "compute" else ("tls", "smtp", "cloudflare")):
@@ -52,6 +55,14 @@ def target(ctx):
                     ctx.root / "migrations/portal"]
     elif kind in IMAGES:
         folders.append(ctx.root / "templates/web")
+    if kind == "overleaf":
+        folders.extend((ctx.root / "lib/leaf.py", ctx.root / "templates/overleaf/proxy.inc"))
+        files["logo.png"] = hashlib.sha256(leaf.logo(ctx.file.parent / "data", ctx.root)).hexdigest()
+        env = ctx.file.parent / "data" / leaf.FOLDER / "config/variables.env"
+        if env.resolve() != env:
+            raise ValueError("内层配置路径含链接")
+        if env.exists():
+            files["variables.env"] = hashlib.sha256(env.read_bytes()).hexdigest()
     for folder in folders:
         for path in sorted(folder.rglob("*")) if folder.is_dir() else [folder]:
             if path.is_file() and "__pycache__" not in path.parts:

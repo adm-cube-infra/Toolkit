@@ -59,17 +59,35 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 | bin/remove | 按实例卸载，保留数据和恢复材料。业务实例与计算节点须先在门户停用 |
 | bin/purge | Web 实例卸载后核对归属并要求输入 DELETE 与完整 UUID，清除数据、本地配置和运行记录。保留 backups、宿主机软件和预置 HTTPS 文件 |
 
+## 容器日志轮转
+
+Toolkit 为管理端认证服务、LDAP、可选的 BMC RADIUS 和各 Web 实例的所有容器（含数据库、缓存和辅助服务）逐个设置 Docker `json-file` 日志驱动。每个容器的标准输出和标准错误按 `max-size=50m` 轮转，`max-file=5` 包含当前文件。此设置不修改主机 Docker 默认值，也不管理应用自行写入的文件或 systemd 日志。
+
+旧实例按下文升级，Compose 会重建配置变化的容器。仅重启旧容器不会应用新设置。升级前如需保留旧日志，请先导出。升级后可逐个核对，停用的 RADIUS 也可检查。
+
+```bash
+read -r -p '容器名或 ID  ' container
+docker inspect --format '{{json .HostConfig.LogConfig}}' "$container"
+```
+
 ## 选择发行版本
 
-当前候选版为 `v0.1.0-rc.6`，支持手动冷备、系统重装恢复及 SSH 主机密钥更换。RC6 包含 Overleaf 同邮箱冲突提示和 AI 密钥失效状态。RC4 和 RC5 实例可按下文升级，先管理端，再升级 AI 与 Overleaf。从 RC4 开始，每份 Toolkit 的持久业务数据位于本目录的 `data/`。旧目录布局不能直接原地升级或导入，旧测试环境请重新部署。正式发布待实际部署后确认。当前 `stable` 没有可选版本。已记录旧 `v0.1.0` 的实验机不能原地降级到候选版，请使用全新实验机。
+当前候选版为 `v0.1.0-rc.7`。升级前安排维护窗口，按恢复指南手动冷备。建议顺序如下。
 
-公网反代模板已修复原生管理后台跳转携带回源端口的问题。已有站点需按 [Portal 公网反代说明](https://github.com/adm-cube-infra/Portal/blob/main/Deploy.md#公网反代与发布)更新 Nginx 公网站点并重载。业务镜像沿用经过验收的原始摘要。每个发行标签固定一套脚本、源码提交和镜像锁。根目录的 `version` 随 Git 标签切换，`config.yaml` 的 `version: 1` 仅描述配置格式。请勿手动改动版本文件来升级。
+1. 在每份 Toolkit 目录中选择同一候选版。管理端先执行 `bin/plan`、`bin/up`，检查认证和门户。
+2. 在 Usage 所在主机运行 `bin/plan` 和 `bin/up` 完成数据库迁移，检查历史报表和节点来源。旧采集器可以继续写入旧格式。请勿先启用新版采集器。
+3. 各计算节点依次运行 `bin/plan`、`bin/up`，有台账的节点另执行 `bin/collect`。等满一个统计周期后检查报表、采集健康和队列。新版把有效全零的用户观测合并记录，保留质量和覆盖时长。回退到不支持覆盖表的旧 Web 会漏读这部分数据，跨版本恢复应使用配套冷备。
+4. AI、Overleaf 在各自目录执行 `bin/plan`、`bin/up`。核对各容器的日志轮转。AI 运行日志默认按 14 天、512 MiB 清理，历史用量和账单保留。
+
+从 RC4 开始，每份 Toolkit 的持久业务数据位于本目录的 `data/`。旧目录布局不能直接原地升级或导入，旧测试环境请重新部署。正式发布待实际部署后确认。当前 `stable` 没有可选版本。已记录旧 `v0.1.0` 的实验机不能原地降级到候选版，请使用全新实验机。
+
+公网反代模板已修复原生管理后台跳转携带回源端口的问题。已有站点需按 [Portal 公网反代说明](https://github.com/adm-cube-infra/Portal/blob/main/Deploy.md#公网反代与发布)更新 Nginx 公网站点并重载。每个发行标签固定一套脚本、源码提交和镜像锁。根目录的 `version` 随 Git 标签切换，`config.yaml` 的 `version: 1` 仅描述配置格式。请勿手动改动版本文件来升级。
 
 在可信的独立 Toolkit Git 目录中，以 root 运行以下命令。目标机需要 Git、Python 3 和 `gpgv`。新管理机可先选择版本，再执行 `bin/init` 和编辑配置。已有实例保留原配置和运行目录。
 
 ```bash
 bin/version
-bin/select-version v0.1.0-rc.6
+bin/select-version v0.1.0-rc.7
 ```
 
 也可把参数换成 `latest` 选择最新版本（含候选版），或用 `stable` 仅选择正式版。没有匹配标签就停止。版本按主、次、补丁和候选序号的数值排序，同号正式版优先。建议先在管理机确定完整标签，再在其他实例选择相同标签。

@@ -649,6 +649,7 @@ def collect(ctx):
         require(count == 1, "转发模板版本不匹配")
         env = dict(
             ADM_NODE_ID=response["id"],
+            ADM_COMPUTE_POLICY="1",
             ADM_NODE_UUID=ctx.instance,
             ADM_DB_PORT=local,
             ADM_COLLECTOR_CONFIG=cfg,

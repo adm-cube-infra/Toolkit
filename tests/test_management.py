@@ -50,6 +50,7 @@ class ManagementTest(unittest.TestCase):
             self.assertEqual(env.stat().st_mode & 0o777, 0o600)
         auth = yaml.safe_load((self.lab / "auth/compose.yaml").read_text())
         for key, service in auth["services"].items():
+            self.assertEqual(service["logging"], {"driver": "json-file", "options": {"max-size": "50m", "max-file": "5"}})
             self.assertEqual(service["container_name"], f"cube-sso-{self.ctx.state['core_ids']['sso']}-{key}")
         self.assertEqual(
             auth["services"]["postgresql"]["volumes"],
@@ -58,6 +59,17 @@ class ManagementTest(unittest.TestCase):
         self.assertEqual(
             auth["networks"]["default"]["labels"][m.LABEL], self.ctx.instance
         )
+
+    def test_ldap_logging(self):
+        (self.lab / "ldap").mkdir()
+        source = self.lab / "cube-sso"
+        source.mkdir()
+        (source / "ldap.yml").write_text("services: {ldap: {}}")
+        m.configure_compose(self.ctx, "ldap")
+        cfg = yaml.safe_load((self.lab / "ldap/compose.yaml").read_text())
+        self.assertEqual(cfg["services"]["ldap"]["logging"], {
+            "driver": "json-file", "options": {"max-size": "50m", "max-file": "5"}
+        })
 
     def test_mount_substitution(self):
         ctx = self.ctx
@@ -222,6 +234,15 @@ class ManagementTest(unittest.TestCase):
         self.enterContext(patch.object(m, "restore_ssh"))
         self.enterContext(patch.object(m, "ssh_files", return_value=[]))
         self.install = self.enterContext(patch.object(m, "install_ssh"))
+
+    def test_dormant_radius_reconciles_without_start(self):
+        self.lifecycle_setup()
+        self.ctx.config["bmc"]["enabled"] = True
+        self.ctx.state["radius_active"] = False
+        with patch.object(m, "health"):
+            m.start(self.ctx)
+        prefix = ("docker", "compose", "-p", "cube-bmc-radius")
+        self.assertEqual([args[4:] for args in self.events if args[:4] == prefix], [("create",)])
 
     def test_remove_and_retry_restore(self):
         self.lifecycle_setup()

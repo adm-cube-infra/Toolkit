@@ -45,6 +45,8 @@ def target(ctx):
     digest = hashlib.sha256()
     folders = [ctx.root / "lib" / ("web.py" if kind in IMAGES else kind + ".py")]
     folders.append(ctx.root / "lib/host_identity.py")
+    if kind == "management" or kind in IMAGES:
+        folders.append(ctx.root / "lib/container_logs.py")
     if kind == "management":
         folders += [ctx.root / "lib/management_update.py", ctx.root / "lib/management_recovery.py", ctx.root / "lib/migrate.py", ctx.root / "templates/management",
                     ctx.root / "migrations/portal"]

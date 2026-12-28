@@ -17,6 +17,8 @@ from uuid import UUID, uuid4
 
 import yaml
 
+from container_logs import logging_config
+
 LAB = Path("/root/lab")
 NGINX = Path("/etc/nginx/conf.d")
 TEMPLATES = Path(__file__).resolve().parents[1] / "templates/management"
@@ -615,6 +617,7 @@ def configure_compose(ctx, name):
     for service, svc in cfg["services"].items():
         svc["container_name"] = sso_name(ctx, service)
         svc["labels"] = labels
+        svc["logging"] = logging_config()
     if name == "auth":
         del cfg["volumes"]
         cfg["services"]["postgresql"]["volumes"] = [
@@ -1257,7 +1260,8 @@ def start(ctx):
             compose(
                 "cube-bmc-radius", RADIUS, "up", "-d", "--wait", "--wait-timeout", "90"
             )
-        elif removed:
+        else:
+            # Reconcile changed options on upgrade without activating a dormant outpost.
             compose("cube-bmc-radius", RADIUS, "create")
     if removed or recovering:
         run("systemctl", "enable", *units(ctx))

@@ -9,6 +9,8 @@ import tempfile
 
 import yaml
 
+from container_logs import logging_config
+
 import management as m
 from management import LAB, NGINX, RADIUS, SYSTEMD, require, run, write
 
@@ -191,6 +193,7 @@ def install(ctx, root, undo):
             undo.copy(ctx.source("BMC")/name, LIB/"cube-bmc"/name)
         path = RADIUS/"compose.yaml"
         cfg = yaml.safe_load(path.read_text())
+        cfg["services"]["radius"]["logging"] = logging_config()
         cfg["services"]["radius"]["image"] = yaml.safe_load((root/"bmc.yaml").read_text())["image"]
         undo.keep(path)
         write(path, yaml.safe_dump(cfg))

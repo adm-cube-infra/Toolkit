@@ -23,6 +23,8 @@ from uuid import UUID
 
 import yaml
 
+from container_logs import logging_config
+
 import host_identity
 
 SERVICE = {"ai": "ai", "overleaf": "sharelatex", "usage": "web"}
@@ -547,6 +549,7 @@ def write_compose(ctx, services):
     for key, entry in services.items():
         entry["labels"] = {"org.cube.instance": ctx.instance, "org.cube.owner": ctx.state["owner"]}
         entry["container_name"] = container(ctx, key)
+        entry["logging"] = logging_config()
     data = dict(
         name=name(ctx),
         services=services,

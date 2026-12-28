@@ -119,6 +119,7 @@ class WebTests(unittest.TestCase):
             cfg = yaml.safe_load(raw)
             self.assertEqual(cfg["name"], "cube-" + self.ctx.instance)
             for key, service in cfg["services"].items():
+                self.assertEqual(service["logging"], {"driver": "json-file", "options": {"max-size": "50m", "max-file": "5"}})
                 self.assertEqual(service["container_name"], web.container(self.ctx, key))
                 self.assertEqual(service["labels"]["org.cube.instance"], self.ctx.instance)
                 self.assertTrue(all(p.startswith("127.0.0.1:") for p in service.get("ports", [])))
@@ -130,6 +131,13 @@ class WebTests(unittest.TestCase):
                     data["bindings"]["environment"]["OVERLEAF_REDIS_PASS"],
                     data["sharelatex"]["environment"]["OVERLEAF_REDIS_PASS"],
                 )
+
+    def test_usage_logging_on_upgrade(self):
+        self.update("usage")
+        web.write_compose(self.ctx, {"db": {"logging": {"driver": "local"}}, "web": {}})
+        cfg = yaml.safe_load((web.project(self.ctx) / "compose.yaml").read_text())
+        for key in ("db", "web"):
+            self.assertEqual(cfg["services"][key]["logging"], {"driver": "json-file", "options": {"max-size": "50m", "max-file": "5"}})
 
     def test_scoped_names_preserve_compose_identity(self):
         for kind, app, service, role in (

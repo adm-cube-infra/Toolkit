@@ -1,4 +1,4 @@
-ghcr.io/adm-cube-infra/cube-ai:v0.1.0-rc.5@sha256:1876cd5127f04655d0c8a5b518e0c92682c6682512d17b546ba6b598a008788b 3ac6fe25c0f3a1b9ebc5f712749cd7b90dd31174
-ghcr.io/adm-cube-infra/cube-usage:v0.1.0-rc.1@sha256:537f545ad1f7cdc0b730124b0a4d6eb27bc95f27af974f520f485fb9f1ba0b16 dd3a391f408a689c7ed5e52b6a061ca79a7b7ddd
+ghcr.io/adm-cube-infra/cube-ai:v0.1.0-rc.7@sha256:719f8caa6e6f60c0aabe83cf324f003ffa5de158b589aff297e62f918c7f1d34 c04ce33110c024d2f3f27ae35179f81bca386eaf
+ghcr.io/adm-cube-infra/cube-usage:v0.1.0-rc.9@sha256:3b1b9f18c3e465f1bb28753f34e9c9b2dbd39c44109a2bb05ba635f21ab9bf4d 26cf41333f6dcbfb728ef02acd88baea4fe0331c
 ghcr.io/adm-cube-infra/cube-ayakaleaf:v0.1.0-rc.6@sha256:0c0bda654271f6197443bf2de60aff5404af94b64cc832f634dc6a89a2f35348 d7eee8e820789c2080b4126161763b5ce0d682ad
 ghcr.io/adm-cube-infra/cube-git-bridge:v0.1.0-rc.6@sha256:b21dd60611b3aa880cf6200129b39096f77d65cb5c7f1fc4a7e8631b25aade93 d7eee8e820789c2080b4126161763b5ce0d682ad

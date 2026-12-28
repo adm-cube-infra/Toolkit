@@ -97,3 +97,7 @@ docker compose -p cube-bmc-radius ps -a
 ```
 
 早于 UUID 容器命名的管理机须先迁移容器名及归属记录。直接使用 Docker 改名会触发归属保护。
+
+## 组件参考
+
+[SSO 手册](https://github.com/adm-cube-infra/SSO/blob/main/Deploy.md) · [Portal 手册](https://github.com/adm-cube-infra/Portal/blob/main/Deploy.md)

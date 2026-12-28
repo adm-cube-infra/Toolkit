@@ -30,3 +30,7 @@ ss -lun 'sport = :1812'
 3. 给测试成员授予该设备的管理员权限。用新会话验证登录、KVM 和虚拟介质，再以无权限账号验证拒绝。撤权后应重新登录验证，原有会话由固件管理。
 
 首台登记后打开监听，未启用时拒绝登录。移除最后一台后关闭监听。移除前核实本地登录并停用设备侧 RADIUS，更新门户登记。单台设备移除无需卸载管理端。公网网页入口、密钥轮换和固件差异详见[设备管理](https://github.com/adm-cube-infra/Docs/blob/main/superadmin-guide/bmc-integration.md)。
+
+## 组件参考
+
+[BMC 手册](https://github.com/adm-cube-infra/BMC/blob/main/Deploy.md)

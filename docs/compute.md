@@ -61,3 +61,7 @@ journalctl --no-pager -n 40 -u 'cube-collect-*'
 Toolkit 的采集服务设置 `ADM_COMPUTE_POLICY=1`。统计范围包含本机独立账号和已启用且有本节点 SSH 权限的 Cube ID。保留 root 的原有采集规则。排除占位账号和同机部署的台账转发账号。身份约每 10 秒刷新一次，已观察到的残余任务仍按实际用量计入。普通用户的有效全零观测共享覆盖记录，报表仍可区分零与未知。
 
 升级时先更新 Usage 服务端及数据库，再切换本节点版本，执行 `bin/up` 和 `bin/collect`。每个来源至少等待一个完整统计周期，核对节点 UUID、最近采样、账号和导出。
+
+## 组件参考
+
+[Compute 手册](https://github.com/adm-cube-infra/Compute/blob/main/Deploy.md)

@@ -39,3 +39,7 @@ bin/doctor
 curl --http2 -fsS -o /dev/null -w '%{http_version} %{http_code}\n' https://overleaf.example.org/logo
 curl --http3-only -fsS -o /dev/null -w '%{http_version} %{http_code}\n' https://overleaf.example.org/logo
 ```
+
+## 组件参考
+
+[Ayakaleaf 手册](https://github.com/adm-cube-infra/Ayakaleaf/blob/cube-server-pro/Deploy.md) · [Ayakaleaf-toolkit 手册](https://github.com/adm-cube-infra/Ayakaleaf-toolkit/blob/master/Deploy.md) · [Ayakaleaf-texlive-full 手册](https://github.com/adm-cube-infra/Ayakaleaf-texlive-full/blob/main/Deploy.md)

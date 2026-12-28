@@ -15,3 +15,7 @@ AI 使用独立 SQLite。打开 `/setup` 设置独立恢复管理员和强密码
 ## 维护
 
 业务数据在本实例的 `data/sqlite/`。升级前保留数据库、实例密钥和旧镜像。按 [Web 版本更新](web.md#在原目录更新版本) 操作，完成后复查原有 Key、账号余额及计费。数据库迁移不能依赖镜像回滚来撤销。
+
+## 组件参考
+
+[AI 手册](https://github.com/adm-cube-infra/AI/blob/main/Deploy.md)

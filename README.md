@@ -81,7 +81,7 @@ Overleaf 使用锁定的 [Ayakaleaf-toolkit](https://github.com/adm-cube-infra/A
 3. 各计算节点依次运行 `bin/plan`、`bin/up`，有台账的节点另执行 `bin/collect`。等满一个统计周期后检查报表、采集健康和队列。新版把有效全零的用户观测合并记录，保留质量和覆盖时长。回退到不支持覆盖表的旧 Web 会漏读这部分数据，跨版本恢复应使用配套冷备。
 4. AI、Overleaf 在各自目录执行 `bin/plan`、`bin/up`。核对各容器的日志轮转。AI 运行日志默认按 14 天、512 MiB 清理，历史用量和账单保留。
 
-从 RC4 开始，每份 Toolkit 的持久业务数据位于本目录的 `data/`。旧目录布局不能直接原地升级或导入，旧测试环境请重新部署。正式发布待实际部署后确认。当前 `stable` 没有可选版本。已记录旧 `v0.1.0` 的实验机不能原地降级到候选版，请使用全新实验机。
+从 RC4 开始，每份 Toolkit 的持久业务数据位于本目录的 `data/`。早于 RC4 的目录布局请重新部署。RC4 至 RC7 的 Overleaf 平铺目录按 [Web 升级说明](Web.md#overleaf-的内层-toolkit) 处理。正式发布待实际部署后确认。当前 `stable` 没有可选版本。已记录旧 `v0.1.0` 的实验机不能原地降级到候选版，请使用全新实验机。
 
 公网反代模板已修复原生管理后台跳转携带回源端口的问题。已有站点需按 [Portal 公网反代说明](https://github.com/adm-cube-infra/Portal/blob/main/Deploy.md#公网反代与发布)更新 Nginx 公网站点并重载。每个发行标签固定一套脚本、源码提交和镜像锁。根目录的 `version` 随 Git 标签切换，`config.yaml` 的 `version: 1` 仅描述配置格式。请勿手动改动版本文件来升级。
 

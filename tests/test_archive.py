@@ -65,7 +65,8 @@ class ArchiveTest(unittest.TestCase):
             self.restore()
 
     def test_other_version(self):
-        (self.new/"version").write_text("v0.1.0-rc.5")
+        version = self.new/"version"
+        version.write_text("v0.0.2" if version.read_text().strip() == "v0.0.1" else "v0.0.1")
         with self.assertRaisesRegex(ValueError,"锁文件"):
             self.restore()
 

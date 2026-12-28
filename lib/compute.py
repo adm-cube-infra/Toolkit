@@ -2,13 +2,16 @@
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess as sp
 import urllib.request
 from pathlib import Path
 
+import host_identity
 from main import canonical, require, write
 
 BASE = Path("/root/lab/pre-cache")
@@ -85,7 +88,12 @@ def check(ctx):
     local_check(ctx)
     if ctx.state.get("status") in ("running", "stopped"):
         installed_identity(ctx)
-        api(ctx, "identity")
+        if ctx.state.get("recovery_pending"):
+            require(host_identity.verified() == ctx.state["recovery_host"], "恢复后 SSH 主机密钥再次变化")
+        identity = api(ctx, "identity")
+        if ctx.state.get("recovery_pending"):
+            ctx.recovery_management = identity["management_host_key"]
+            print("门户确认的管理节点 SSH 指纹", host_identity.fingerprint(ctx.recovery_management))
 
 
 def split_installer(script):
@@ -154,7 +162,7 @@ def prepare(ctx):
 
 
 def api(ctx, op):
-    host = " ".join(Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().split()[:2])
+    host = host_key()
     data = dict(
         op=op,
         instance=ctx.instance,
@@ -169,7 +177,10 @@ def api(ctx, op):
         data=json.dumps(data).encode(),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    trust = ssl.create_default_context()
+    if ctx.state.get("recovery_pending"):
+        trust.load_verify_locations(cafile=str(CA))
+    with urllib.request.urlopen(req, timeout=30, context=trust) as resp:
         r = json.load(resp)
     require(r["instance"] == ctx.instance and r["id"] == data["id"], "管理端身份不符")
     return r
@@ -276,6 +287,16 @@ def preflight(ctx, previous):
 
 def unchanged(ctx):
     require(not ctx.state.get("applied_installer"), "有未完成的更新，请恢复更新目标并复核")
+    if ctx.state.get("recovery_pending"):
+        activate_restore(ctx)
+        if ctx.state.get("recover_collectors"):
+            collect(ctx)
+        health(ctx)
+        for key in ("recovery_pending", "recover_collectors", "recovery_host"):
+            ctx.state.pop(key, None)
+        (ctx.data / "restore-node.json").unlink(missing_ok=True)
+        ctx.save()
+        return
     health(ctx)
 
 
@@ -304,16 +325,175 @@ def update(ctx, previous):
     ctx.state.pop("applied_installer", None)
 
 
+CA = Path("/usr/local/share/ca-certificates/cube.crt")
+ADDRESS = Path("/etc/cube-addresses.yaml")
+PUSH = Path("/etc/cube-push")
+LABEL = Path("/etc/cube-node")
+SSSD = Path("/etc/sssd/sssd.conf")
+AUTH = Path("/root/.ssh/authorized_keys")
+BIND_COMMAND = 'command="/usr/local/sbin/cube-links-node"'
+CACHE = ("instance", "client", "completed", "watch", "watch.pub", "stream", "stream.pub",
+         "cube-compute", "bindings", "nodeproof.py", "cloudflared")
+
+
 def backup_paths(ctx):
-    return [
-        BASE,
-        NODE,
-        BINDINGS,
-        Path("/etc/cube-node"),
-        *[Path("/etc") / name for name in ETC],
-        Path("/etc/cube-push"),
-        TELEMETRY,
-    ]
+    installed_identity(ctx)
+    for unit in FIXED + ctx.state.get("collector_units", []) + [
+        name.replace(".timer", ".service") for name in FIXED if name.endswith(".timer")
+    ]:
+        status = sp.check_output(["systemctl", "show", "-p", "ActiveState", "--value", unit], text=True)
+        require(status.strip() == "inactive", "节点任务尚未停止 " + unit)
+    require(not any((BINDINGS / p).exists() for p in ("undo", "keys", "keys.staging"))
+            and not ctx.state.get("applied_installer"),
+            "请先完成计算节点身份关联或升级")
+    # Never archive before.tgz (it includes the machine's SSH private keys),
+    # global authorized_keys, policy caches, or the temporary claim response.
+    paths = [*(BASE / name for name in CACHE), NODE, BINDINGS, LABEL, PUSH, TELEMETRY, CA, ADDRESS, SSSD]
+    for path in paths:
+        require(path.resolve() == path and path.exists(), "节点材料缺失或被替换 " + str(path))
+    return paths
+
+
+def host_key():
+    return " ".join(Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().split()[:2])
+
+
+def overrides():
+    result = {}
+    for line in sp.check_output(["sss_override", "user-find"], text=True).splitlines():
+        fields = line.split(":")
+        login = fields[0].removesuffix("@cube")
+        require(re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", login) and len(fields) >= 6
+                and fields[2].isdigit() and fields[3].isdigit() and fields[5].startswith("/"),
+                "请复核 SSSD 本地身份映射")
+        result[login] = [fields[2], fields[3], fields[5]]
+    return result
+
+
+def local_bindings(directory):
+    # A local login (including parked accounts) is part of the host administrator's
+    # backup, never copy passwd/shadow or recreate a user with somebody else's UID.
+    accounts = {row[0]: row[2:] for row in (s.split(":") for s in Path("/etc/passwd").read_text().splitlines())}
+    result = {}
+    for path in directory.glob("*.json"):
+        record = json.loads(path.read_bytes())
+        held = "cubehold" + record["uid"]
+        if held in accounts:
+            row = accounts[held]
+            require(row[-2:] == ["/nonexistent", "/usr/sbin/nologin"] and
+                    any(s.startswith(held + ":!:") for s in Path("/etc/shadow").read_text().splitlines()),
+                    "请检查本地占位账号 " + held)
+            result[held] = row
+        elif record["state"] in ("bound", "frozen"):
+            raise ValueError("缺少本地占位账号 " + held)
+        else:
+            login = next((k for k, v in accounts.items() if v[0] == record["uid"]), None)
+            require(login, "请先恢复解绑后的本地用户 " + record["uid"])
+            result[login] = accounts[login]
+    return result
+
+
+def backup_metadata(ctx):
+    lines = [s for s in AUTH.read_text().splitlines() if s.startswith("restrict,from=") and BIND_COMMAND in s]
+    require(len(lines) == 1, "节点身份关联 SSH 公钥不唯一")
+    key = lines[0].split(BIND_COMMAND + " ", 1)[1]
+    require(re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/]{68}", key), "节点身份关联公钥异常")
+    return dict(host_key=host_identity.verified(), linkkey=key, overrides=overrides(), local=local_bindings(BINDINGS))
+
+
+def restore_check(ctx, old_root, system):
+    local_check(ctx)
+    md = ctx.restore_metadata
+    ctx.recovery_host = host_identity.confirm(md["host_key"])
+    for path in (BASE, NODE, BINDINGS, LABEL, PUSH, TELEMETRY, CA, ADDRESS, SSSD,
+                 Path("/var/lib/cube-replica"), Path("/var/lib/misc/passwd.db"), Path("/var/lib/misc/group.db"),
+                 Path("/usr/local/lib/cube-node"), Path("/usr/local/sbin/cube-links-node"),
+                 *Path("/var/lib/sss/db").glob("cache_*.ldb"),
+                 *(UNITS / name for name in FIXED + ctx.state.get("collector_units", []))):
+        require(not path.exists() and path.resolve() == path, "已有身份或服务配置 " + str(path))
+    require(AUTH.resolve() == AUTH and not (AUTH.exists() and BIND_COMMAND in AUTH.read_text()),
+            "已有身份关联入口，请先复核")
+    for name in ETC:
+        require(digest(Path("/etc") / name) == digest(ctx.restore_data / "before" / name),
+                "登录基线与原节点不一致，请复核 " + name)
+    bindings = system / BINDINGS.relative_to("/")
+    require(not (bindings / "undo").exists() and local_bindings(bindings) == md["local"],
+            "请先按原 UID/GID 恢复节点本地用户与占位账号")
+    for path in (NODE, BINDINGS / "instance", BASE / "instance"):
+        require((system / path.relative_to("/")).read_text().strip() == ctx.instance,
+                "备份中的计算节点 UUID 不符")
+    for path in [*(BASE / name for name in CACHE), CA, ADDRESS, SSSD, PUSH / "node", PUSH / "hosts", LABEL]:
+        require((system / path.relative_to("/")).exists(), "备份缺失节点材料 " + str(path))
+    require((system / TELEMETRY.relative_to("/")).read_bytes() ==
+            (system / BASE.relative_to("/") / "client").read_bytes(), "备份内节点凭据不符")
+    installer = ctx.restore_data / "install.py"
+    require(digest(installer) == ctx.config["installer_sha256"], "安装器与配置不符")
+    login = re.search(r'^recovery = "([a-z_][a-z0-9_.-]{0,31})"$', installer.read_text(), re.M)
+    require(login and any(s.startswith(login[1] + ":") for s in Path("/etc/passwd").read_text().splitlines()),
+            "请先恢复本地应急登录账号")
+
+
+def restore(ctx, old_root, system):
+    # Only put back this node's private files. PAM, NSS, sudo and users remain untouched
+    # until the Portal confirms this UUID/host key/credential during the next bin/up.
+    BASE.mkdir(mode=0o700, parents=True)
+    for path in [*(BASE / name for name in CACHE), NODE, BINDINGS, LABEL, PUSH, TELEMETRY, CA, ADDRESS]:
+        source = system / path.relative_to("/")
+        path.parent.mkdir(exist_ok=True, parents=True)
+        if source.is_dir():
+            shutil.copytree(source, path)
+        else:
+            shutil.copy2(source, path)
+    # The connector must reacquire its configuration after systemd is rebuilt.
+    (PUSH / "tunnel.sha").unlink(missing_ok=True)
+    shutil.copy2(CA, BASE / "cube.crt")
+    sp.run(["tar", "-czf", BASE / "before.tgz", "-C", "/", "etc/ssh", "etc/nsswitch.conf",
+            "etc/pam.d", "etc/sudoers.d"], check=True)
+    hosts = (PUSH / "hosts").read_text().strip().split()
+    server = " ".join(hosts[1:3])
+    require(re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/]{68}", server), "管理节点主机公钥无效")
+    ldap = (system / SSSD.relative_to("/")).read_text()
+    reader = re.search(r"^ldap_default_authtok[ \t]*=[ \t]*(.+)$", ldap, re.M)
+    require(reader, "缺少 LDAP 读取凭据")
+    data = dict(id=LABEL.read_text().strip(), instance=ctx.instance, watch=(PUSH / "node").read_text().strip(),
+                hostkey=server, reader=reader[1], linkkey=ctx.restore_metadata["linkkey"])
+    write(ctx.data / "restore-node.json", json.dumps(dict(config=data, sssd=ldap,
+                                                        overrides=ctx.restore_metadata["overrides"])))
+    ctx.state.update(recovery_pending=True, recovery_host=ctx.recovery_host, recover_collectors=bool(ctx.state.get("collector_units")),
+                     collector_units=[])
+    installed_identity(ctx)
+
+
+def activate_restore(ctx):
+    # The normal enrollment client needs a transient ticket and changes the controller's
+    # lifecycle state. Replay its pinned local install steps with the original credentials.
+    payload = json.loads((ctx.data / "restore-node.json").read_bytes())
+    config = BASE / "config.json"
+    payload["config"]["hostkey"] = ctx.recovery_management
+    write(config, json.dumps(payload["config"]))
+    previous = os.umask(0o022)
+    try:
+        sp.run(["apt-get", "update"], check=True)
+        sp.run(["apt-get", "install", "-y", "sudo", "openssh-server", "git"], check=True)
+        sp.run(["bash", "cube-compute/join/packages"], cwd=BASE, check=True)
+        if payload["overrides"]:
+            write(SSSD, payload["sssd"])
+            sp.run(["update-ca-certificates"], check=True)
+            for name in ("nss", "pam", "ssh"):
+                system("disable", "--now", "sssd-" + name + ".socket")
+            system("restart", "sssd")
+            for name, (uid, gid, home) in payload["overrides"].items():
+                sp.run(["getent", "-s", "sss", "passwd", name + "@cube"], check=True, stdout=sp.DEVNULL)
+                sp.run(["sss_override", "user-add", name + "@cube", "-u", uid, "-g", gid, "-h", home],
+                       check=True)
+            require(overrides() == payload["overrides"], "身份覆盖恢复不一致")
+        for script in ("configure", "services", "links"):
+            sp.run(["bash", "cube-compute/join/" + script], cwd=BASE, check=True)
+        ctx.state["files"] = {name: digest(Path("/etc") / name) for name in ETC}
+        ctx.save()
+    finally:
+        os.umask(previous)
+        config.unlink(missing_ok=True)
 
 
 def system(*args):
@@ -391,7 +571,7 @@ def collect(ctx):
         ctx.save()
     if sources:
         src = ctx.source("Usage")
-        venv = ctx.data / "venv"
+        venv = ctx.runtime / "venv"
         sp.run(["python3", "-m", "venv", venv], check=True)
         cmd = [
             venv / "bin/pip",
@@ -499,5 +679,6 @@ def collect(ctx):
         system("daemon-reload")
         system("enable", stream, collector)
         system("restart", stream, collector)
-        system("is-active", stream, collector)
+        for unit in (stream, collector):
+            system("is-active", "--quiet", unit)
     print("已同步台账数量", len(sources))

@@ -44,7 +44,6 @@ class CommandTest(unittest.TestCase):
         )
         for p in (
             patch.object(main, "ROOT", self.root),
-            patch.object(main, "STORE", self.root / "data"),
             patch.object(main.importlib, "import_module", return_value=self.adapter),
         ):
             p.start()
@@ -88,7 +87,7 @@ class CommandTest(unittest.TestCase):
             self.config[key] = old
 
     def test_protect_unknown_data(self):
-        data = main.STORE / self.config["instance"]
+        data = self.root / "data"
         data.mkdir(parents=True)
         with self.assertRaises(ValueError):
             self.execute("up")

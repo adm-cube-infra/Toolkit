@@ -64,6 +64,58 @@ class UpdateTest(unittest.TestCase):
         compute.preflight(self.ctx, previous)
         compute.update(self.ctx, previous)
 
+    def test_cold_backup_excludes_host_private_keys_and_cache_archive(self):
+        c = self.ctx
+        for name in ("CA", "ADDRESS", "LABEL", "PUSH", "SSSD"):
+            p = c.data / name
+            p.touch()
+            self.enterContext(patch.object(compute, name, p))
+        for name in compute.CACHE:
+            path = compute.BASE / name
+            if not path.exists():
+                path.touch()
+        with patch.object(compute.sp, "check_output", return_value="inactive"):
+            files = compute.backup_paths(c)
+            self.assertNotIn(compute.BASE, files)
+            self.assertNotIn(compute.BASE / "before.tgz", files)
+            self.assertNotIn(compute.AUTH, files)
+            self.assertIn(compute.BASE / "watch", files)
+            (compute.BINDINGS / "undo").touch()
+            with self.assertRaisesRegex(ValueError, "身份关联"):
+                compute.backup_paths(c)
+        with patch.object(compute.sp, "check_output", return_value="active"):
+            with self.assertRaisesRegex(ValueError, "尚未停止"):
+                compute.backup_paths(c)
+
+    def test_recovery_must_confirm_identity_then_rebuild_and_resync(self):
+        c = self.ctx
+        c.state.update(recovery_pending=True, recovery_host="new", recover_collectors=True)
+        verify = self.enterContext(patch.object(compute.host_identity, "verified", return_value="tampered"))
+        with self.assertRaisesRegex(ValueError, "密钥再次变化"):
+            compute.check(c)
+        verify.return_value = "new"
+        self.api.return_value = dict(management_host_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "a" * 43)
+        payload = c.data / "restore-node.json"
+        payload.write_text(json.dumps(dict(config={"id": "c1"}, overrides={})))
+        with patch.object(compute, "collect") as collect:
+            self.api.side_effect = RuntimeError("invalid identity")
+            with self.assertRaisesRegex(RuntimeError, "invalid identity"):
+                compute.check(c)
+            self.run.assert_not_called()
+            self.api.side_effect = None
+            compute.check(c)
+            collect.side_effect = RuntimeError("offline")
+            with self.assertRaisesRegex(RuntimeError, "offline"):
+                compute.unchanged(c)
+            self.assertTrue(c.state["recovery_pending"])
+            self.assertTrue(payload.is_file())
+            self.assertFalse((compute.BASE / "config.json").exists())
+            collect.side_effect = None
+            compute.unchanged(c)
+            self.assertFalse(payload.exists())
+            self.assertNotIn("recovery_pending", c.state)
+            self.assertIn(["bash", "cube-compute/join/configure"], [call.args[0] for call in self.run.call_args_list])
+
     def test_version_change_reuses_credentials(self):
         self.ctx.state["collector_units"] = ["cube-stream-test.service"]
         self.apply(self.previous)

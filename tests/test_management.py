@@ -2,7 +2,6 @@
 
 import json
 import sys
-import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -170,12 +169,17 @@ class ManagementTest(unittest.TestCase):
         (self.lab / ".instance").write_text(self.ctx.instance)
         (self.lab / "guard").mkdir()
         (self.data / "portal-pg").mkdir()
-        (self.data / "portal-pg/PG_VERSION").write_text("17\n")
+        self.enterContext(patch.object(m, "PG_MOUNT", self.data / "portal-pg"))
+        (m.PG_MOUNT / "db").mkdir()
+        (m.PG_MOUNT / "db/PG_VERSION").write_text("17\n")
         for key in ("NGINX", "SYSTEMD", "PG_CONF"):
             path = self.data / key
             path.mkdir()
             self.enterContext(patch.object(m, key, path))
         (m.PG_CONF / "17/cube").mkdir(parents=True)
+        for path, content in m.pg_files(self.ctx, "17").items():
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(content)
         for name in m.SITES:
             (m.NGINX / name).write_text("old-" + name)
         self.ctx.state["sites"] = {name: m.digest(m.NGINX / name) for name in m.SITES}
@@ -193,7 +197,7 @@ class ManagementTest(unittest.TestCase):
                 self.assertEqual(args[-1].parent in (m.NGINX, m.SYSTEMD), True)
                 return real_run(*args, **kwargs)
             if args[0] == "pg_conftool":
-                return f"data_directory = '{self.data}/portal-pg'"
+                return f"data_directory = '{m.PG_MOUNT}/db'"
             if args[:2] == ("systemctl", "show"):
                 return "active" if self.active else "inactive"
             if args[:2] == ("systemctl", "is-active"):
@@ -202,7 +206,7 @@ class ManagementTest(unittest.TestCase):
                 self.active = args[1] == "start"
             if args[0] == "runuser":
                 self.assertTrue(self.active)
-                return str(self.data / "portal-pg")
+                return str(m.PG_MOUNT / "db")
             if args[:2] == ("docker", "inspect"):
                 return "false"
             if args[:3] == ("docker", "network", "inspect"):
@@ -255,26 +259,11 @@ class ManagementTest(unittest.TestCase):
 
     def test_backup_then_start(self):
         self.lifecycle_setup()
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            patch.object(main, "ROOT", Path(tmp)),
-        ):
-            self.ctx.module = m
-            self.ctx.lifecycle = lambda op: m.lifecycle(self.ctx, op)
-            self.ctx.file = Path(tmp) / "config.yaml"
-            self.ctx.record = Path(tmp) / "state.json"
-            self.ctx.file.touch()
-            self.ctx.record.touch()
-
-            def local_paths(ctx):
-                m.assert_databases_stopped(ctx)
-                return []
-
-            with patch.object(m, "backup_paths", side_effect=local_paths):
-                main.Context.backup(self.ctx)
-            (archive,) = (Path(tmp) / "backups").glob("*.tar")
-            with tarfile.open(archive) as tar:
-                self.assertIn(str(self.lab / ".instance").lstrip("/"), tar.getnames())
+        self.ctx.module = m
+        self.ctx.lifecycle = lambda op: m.lifecycle(self.ctx, op)
+        with patch.object(main.archive, "create", side_effect=m.assert_databases_stopped) as create:
+            main.Context.backup(self.ctx)
+        create.assert_called_once_with(self.ctx)
         self.assertTrue(self.active)
         self.install.assert_not_called()
         self.assertTrue(

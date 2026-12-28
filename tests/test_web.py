@@ -223,6 +223,89 @@ class WebTests(unittest.TestCase):
         )
         return c
 
+    def test_cold_restore_rebases_credentials_before_first_up(self):
+        for kind in ("ai", "usage", "overleaf"):
+            with self.subTest(kind=kind):
+                self.update(kind)
+                c = self.ctx
+                c.config = {}
+                c.images = {kind: "old"}
+                self.info["confirmed"] = True
+                parent = self.tmp / kind
+                old = parent / "old"
+                system = parent / "staged"
+                c.restore_data = data = system / "data"
+                c.restore_metadata = dict(host_key="original")
+                c.data = parent / "new/data"
+                c.state.update(status="stopped", previous={"ai": "obsolete"})
+                app = data / "app"
+                web.put(app / "registration.json", json.dumps(self.info))
+                web.put(app / "access.json", json.dumps(self.d))
+                web.put(app / "secret", "durable")
+                web.put(data / "cluster/applications.json", "[]")
+                state = c.state["web"]
+                state.update(dirs={str(old / "data/app"): [1, 2]}, files={}, users={}, initialized=True,
+                             data_keys={str(old / "data/app/secret"): web.digest(app / "secret")})
+                paths = tuple(parent / k for k in ("trust", "state", "script", "service", "nginx"))
+                web.put(system / paths[0].relative_to("/") / "trust.pem", "trust")
+                web.put(system / paths[1].relative_to("/") / "revoked.json", '{"cutoff":123}')
+                with (
+                    patch.object(web, "manifest", return_value=paths),
+                    patch.object(web, "check_config"),
+                    patch.object(web.host_identity, "confirm", return_value="fresh") as changed,
+                    patch.object(web.host_identity, "verified", return_value="tampered") as pin,
+                    patch.object(web.ssl, "create_default_context"),
+                    patch.object(web.shutil, "which", return_value=None),
+                    patch.object(web, "run") as run,
+                ):
+
+                    web.put(app / "secret", "modified")
+                    with self.assertRaisesRegex(ValueError, "凭据"):
+                        web.restore_check(c, old, system)
+                    web.put(app / "secret", "durable")
+                    web.restore_check(c, old, system)
+                    self.assertFalse(paths[0].exists())
+                    c.data.parent.mkdir()
+                    data.rename(c.data)
+                    web.restore(c, old, system)
+                    self.assertTrue(c.state["recovery_pending"])
+                    self.assertNotIn("previous", c.state)
+                    self.assertEqual(state["dirs"][str(c.data / "app")], web.stamp(c.data / "app"))
+                    self.assertEqual(state["data_keys"][str(c.data / "app/secret")],
+                                     web.digest(c.data / "app/secret"))
+                    self.assertEqual((paths[0] / "trust.pem").read_text(), "trust")
+                    self.assertTrue((c.data / "restore-revoked.json").exists())
+                    run.assert_not_called()
+                    with (
+                        patch.object(web, "api", return_value=dict(instance="other")) as api,
+                        patch.object(web, "prepare") as prepare,
+                        patch.object(web, "up") as up,
+                        patch.object(web, "service_images"),
+                    ):
+                        changed.assert_called_with("original")
+                        with self.assertRaisesRegex(ValueError, "密钥再次变化"):
+                            web.unchanged(c)
+                        pin.return_value = "fresh"
+                        with self.assertRaisesRegex(ValueError, "门户"):
+                            web.unchanged(c)
+                        prepare.assert_not_called()
+                        api.return_value = dict(instance=c.instance)
+                        web.unchanged(c)
+                        up.assert_called_once_with(c, sources=None)
+                        self.assertNotIn("recovery_pending", c.state)
+                        self.assertFalse((c.data / "restore-revoked.json").exists())
+
+    def test_cold_backup_rejects_running_containers_and_open_rotations(self):
+        c = self.installed()
+        web.put(self.manifest[0] / "trust.pem", "bundle")
+        with patch.object(web, "verify"), patch.object(web, "output", side_effect=["running", "", "inactive"]):
+            with self.assertRaisesRegex(ValueError, "仍在运行"):
+                web.backup_paths(c)
+            self.assertEqual(web.backup_paths(c)[0], self.manifest[0] / "trust.pem")
+            web.put(self.manifest[0] / "mysql-rollback.json", "{}")
+            with self.assertRaisesRegex(ValueError, "轮换"):
+                web.backup_paths(c)
+
     def test_restore_generated_files_and_images_preserve_database(self):
         c = self.installed()
         web.put(self.tmp / "sqlite/db", "original")

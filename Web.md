@@ -1,5 +1,7 @@
 # Web 业务机部署与维护
 
+[手动冷备与重装恢复](Recovery.md) · 更新不会自动生成冷备份。
+
 适用于 Debian 13 的 AMD64、ARM64 主机。AI、Usage、Ayakaleaf 分别使用配置中的 `ai`、`usage`、`overleaf`。本页供负责目标机和门户的管理员使用。
 
 ## 安装前
@@ -8,7 +10,7 @@ AI 和 Ayakaleaf 使用 GHCR 时，仍需在本机构建小型账号关联服务
 
 1. 准备独立内网域名，每个实例一个。目标机、管理端和使用者都要能解析该域名，目标机应解析到本机唯一的内网 IPv4。管理端看到的目标机源地址应与该地址相同。目标机须能访问门户、管理域名、Cube ID，管理端须能通过 HTTPS 和 SSH 访问业务机。Usage 采集还要求计算节点能通过 SSH 连接业务机。使用防火墙限定来源。
 2. 准备匹配站点域名的完整 HTTPS 证书链和私钥，默认位于 `/etc/cube/tls/fullchain.pem`、`/etc/cube/tls/privkey.pem`。私钥只允许管理员读取。多个站点可以共用同一份覆盖相应域名的证书。配置中的 `ca` 用于校验管理端，与站点私钥分开保存。宿主机保留 SSH Ed25519 主机密钥，允许管理端使用限定命令的 root 公钥登录。
-3. 预留系统盘空间，核对 `findmnt -T /var/lib`、`df -h /var/lib`。业务数据在 `/var/lib/cube/<实例 UUID>/`，冷备份在本实例 Toolkit 的 `backups/`。另留 Docker 镜像和源码空间。Ayakaleaf 需要支持 MongoDB 8 的 CPU，首次启动包含 MongoDB 单节点副本集初始化。
+3. 预留系统盘空间，核对 `findmnt -T .`、`df -h .`。业务数据在 `data/`，冷备份在本实例 Toolkit 的 `backups/`。另留 Docker 镜像和源码空间。Ayakaleaf 需要支持 MongoDB 8 的 CPU，首次启动包含 MongoDB 单节点副本集初始化。
 4. 用 root 安装基础命令。准备好 Debian、GitHub、GHCR、Docker Hub 访问条件。Docker 守护进程的代理单独配置。若已安装 Docker，确认能用 Compose v2。接收服务和采集转发账号从 50000–59999 分配可用 UID、GID，请核对与本地目录服务的编号规划。Toolkit 按需安装缺失的系统依赖，启用 Docker、Nginx 和 SSH。
 
 ```sh
@@ -35,7 +37,7 @@ bin/status
 `bin/prepare` 可单独准备依赖和镜像。门户令牌有效期有限，可在准备后重新下载。接入串行处理，完成当前实例并在门户确认启用后再接入下一实例。健康回执成功后本地配置删除一次性令牌，保留部署记录和接入凭据。已领取配置后中途失败，可先查 `bin/up` 输出、Docker 和 systemd 日志，排除原因再执行 `bin/up`。已过期或丢失领取回包时，在门户取消原申请、重新签发同一实例的配置。取消不会清理目标机。
 
 - AI 使用独立 SQLite。初次安装期间限制站点仅管理员可访问，打开 `/setup` 设置独立恢复管理员和强密码，检查站点地址、Cube ID 和公开注册设置。在门户启用并授权后验证 `/sign-in?via=cube`，另用无权限账号检查拒绝访问。
-- Usage 使用独立 MySQL。首次初始化生成本地恢复口令，保存在 `/var/lib/cube/<实例 UUID>/app/recovery`。限制该文件权限，交接到密码保管系统。核对报表来源、用户权限、采集最近时间和实时数据。
+- Usage 使用独立 MySQL。首次初始化生成本地恢复口令，保存在 `data/app/recovery`。限制该文件权限，交接到密码保管系统。核对报表来源、用户权限、采集最近时间和实时数据。
 - Ayakaleaf 同时部署 Web、Git Bridge、MongoDB、Redis。先限制管理员来源，完成首位管理员配置。授权后用 `/oidc/login` 登录，创建并保存项目，生成 Git Token 并用 `git ls-remote` 验证。沙箱 TeX Live 镜像、外网 Tunnel 和 Access 另行部署。
 
 ## 在原目录更新版本
@@ -50,7 +52,7 @@ bin/status
 
 `bin/plan` 会列出本实例相关的变更，不启动容器。预构建应用在 `images.lock` 锁定完整镜像引用和源码提交，Ayakaleaf 与 Git Bridge 配套更新。使用 `build: true` 时改用 `versions.lock` 中的应用源码提交。Portal 接收程序和 Usage 部署脚本也使用 `versions.lock`。只改预构建镜像的标签、保留旧摘要，无法取得新镜像。证书内容、配置或 Web 部署脚本变化也会触发更新。
 
-已有实例首次切换到带部署摘要的版本，或检测到变化时，`bin/up` 先冷备并检查归档，再准备镜像、更新本实例服务、核对健康状态和实际镜像。即使原先停服，更新成功也会启动实例。没有变化时会启动已停止的服务并检查运行状态，Usage 另向门户核对来源。升级和增减来源分开执行，若两者都变更，升级成功后再执行一次 `bin/up`。
+已有实例首次切换到带部署摘要的版本，或检测到变化时，`bin/up` 准备镜像、更新本实例服务、核对健康状态和实际镜像。即使原先停服，更新成功也会启动实例。没有变化时会启动已停止的服务并检查运行状态，Usage 另向门户核对来源。升级和增减来源分开执行，若两者都变更，升级成功后再执行一次 `bin/up`。
 
 镜像准备失败时旧部署保持原样。应用更新失败时，工具尝试恢复原来生成的 Compose、应用配置、接收服务、站点配置和镜像，核对健康状态后仍以失败退出。原先停服的实例恢复核验后会再次停服。根目录目标配置、版本锁和外部证书文件保留当前内容，排除故障后可重试。若提示自动恢复未通过核验，先检查 `bin/status`、`bin/logs` 和冷备份，确认新旧版本的数据结构兼容性。
 
@@ -70,7 +72,7 @@ bin/status
 | `bin/status`、`bin/logs` | 查看本项目服务、站点接收程序状态及近期日志 |
 | `bin/stop`、`bin/start`、`bin/restart` | 停止或启动已登记的容器和接收程序。停止期间保留 Nginx 站点，入口可能返回 502 |
 | `bin/backup` | 运行中的实例先停服，归档业务数据、密钥、配置和归属记录，再启动。安排停写窗口，把备份加密转存至独立位置 |
-| `bin/upgrade` | 强制执行一次带冷备的更新。常规升级用 `bin/up` 即可 |
+| `bin/upgrade` | 强制执行一次更新，备份需手动进行。常规升级用 `bin/up` 即可 |
 | `bin/rollback` | 切回上次镜像并检查服务，Ayakaleaf 和 Git Bridge 成组切换。保留旧镜像缓存和相关源码，事先确认数据库结构向下兼容。回退后下次 `bin/up` 将重新核对并应用当前目标版本 |
 | `bin/build` | 用锁定源码在本机构建并部署。需要 Buildx 和相应依赖源，Ayakaleaf 还需 Node.js 24、Corepack、Java 21 和 Maven。此后希望继续本地构建时在配置顶层指定 `build: true` |
 
@@ -96,7 +98,7 @@ Usage 移除采集账号时先撤销该账号的授权密钥，再等待专属 S
 | usage | web、mysql |
 | ayakaleaf | web、mongo、redis、git-bridge、bindings |
 
-本地构建的镜像仓库名也包含应用类型和 UUID。预构建镜像继续使用 images.lock 中的组织镜像名和摘要。Compose 项目名仍为 `cube-<UUID>`，内部服务名、网络、目录和身份标识保持不变。使用现有目录升级时，执行 `bin/plan` 核对后运行 `bin/up`，工具会自动冷备。首次切换会重建容器，需安排停机窗口。更新直接引用容器名称的监控和备份脚本，建议按标签查找。
+本地构建的镜像仓库名也包含应用类型和 UUID。预构建镜像继续使用 images.lock 中的组织镜像名和摘要。Compose 项目名仍为 `cube-<UUID>`，内部服务名、网络、目录和身份标识保持不变。使用现有目录升级时，执行 `bin/plan` 核对后运行 `bin/up`，请在执行更新之前手动备份。首次切换会重建容器，需安排停机窗口。更新直接引用容器名称的监控和备份脚本，建议按标签查找。
 
 ```bash
 uuid=$(python3 -c 'import json; print(json.load(open("runtime/state.json"))["identity"]["instance"])')

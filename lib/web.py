@@ -23,6 +23,8 @@ from uuid import UUID
 
 import yaml
 
+import host_identity
+
 SERVICE = {"ai": "ai", "overleaf": "sharelatex", "usage": "web"}
 MONGO = "mongo:8.0@sha256:409c6c0c62512e19f2b24460e17d5114ed147d555ef4b782d72c902cb816c81c"
 REDIS = "redis:7.4@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669"
@@ -125,7 +127,7 @@ def compose(ctx, *args, **kw):
     return run("docker", "compose", *args, cwd=project(ctx), **kw)
 
 
-def check(ctx):
+def check_config(ctx):
     uri = urlsplit(ctx.config["portal"])
     require(
         uri.scheme == "https"
@@ -144,7 +146,11 @@ def check(ctx):
         )
     ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(tls["certificate"], tls["private_key"])
     require(1 <= int(ctx.config.get("ssh_port", 22)) <= 65535)
-    if "web" in ctx.state:
+
+
+def check(ctx):
+    check_config(ctx)
+    if "web" in ctx.state and not ctx.state.get("recovery_pending"):
         require(not ctx.state["web"].get("removing"), "请先完成实例移除")
         verify(ctx)
 
@@ -836,7 +842,7 @@ def allocate(ctx, d):
     web = ctx.state["web"]
     require(web["site"] == d["client_id"] and web["host"] == hostname and web["ip"] == ip)
     verify(ctx)
-    if not web["system"]:
+    if not web["system"] or ctx.state.get("recovery_pending") and not web.get("mounts"):
         for key, port in web["ports"].items():
             with socket.socket() as sock:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -979,7 +985,18 @@ def install_edge(ctx, info, d):
         require(public not in existing, "该信任公钥已由其他 SSH 命令管理")
         put(AUTH, existing + ("" if not existing or existing.endswith("\n") else "\n") + line + "\n")
     web["authority"] = line
-    user_account(ctx, "ce-" + site[-20:])
+    user = "ce-" + site[-20:]
+    user_account(ctx, user)
+    cutoff = ctx.data / "restore-revoked.json"
+    if ctx.state.get("recovery_pending") and cutoff.exists() and str(state) not in web["system"]:
+        uid = web["users"][user]["uid"]
+        state.mkdir(mode=0o755)
+        state.chmod(0o755)
+        os.chown(state, uid, -1)
+        put(state / "revoked.json", cutoff.read_text())
+        os.chown(state / "revoked.json", uid, -1)
+        web["system"][str(state)] = stamp(state)
+        ctx.save()
     system_file(ctx, script, (edge / "replica.py").read_text(), 0o644)
     tls = ctx.config["tls"]
     system_file(
@@ -1365,6 +1382,22 @@ def same_sources(ctx, nodes):
 
 def unchanged(ctx):
     info, _ = deployed(ctx)
+    if ctx.state.get("recovery_pending"):
+        current = host_identity.verified()
+        require(current == ctx.state["recovery_host"], "恢复后 SSH 主机密钥再次变化")
+        result = api(ctx, "identity", receipt=info["receipt"], host_key=current)
+        require(result.get("instance") == ctx.instance, "门户未确认原 Web 实例")
+        sources = api(ctx, "sources", receipt=info["receipt"]) if ctx.kind == "usage" else {}
+        prepare(ctx)
+        # A normal up re-renders all absolute paths and recreates Usage stream users.
+        up(ctx, sources=sources if "nodes" in sources else None)
+        service_images(ctx)
+        (ctx.data / "restore-revoked.json").unlink(missing_ok=True)
+        ctx.state["release"] = ctx.images
+        ctx.state.pop("recovery_pending")
+        ctx.state.pop("recovery_host")
+        ctx.save()
+        return
     ctx.images = dict(ctx.state["release"])
     if ctx.kind == "usage":
         ctx.state["web_images"] = {"usage": ctx.images["usage"]}
@@ -1613,4 +1646,81 @@ def lifecycle(ctx, action):
 def backup_paths(ctx):
     verify(ctx)
     base, state, *_ = manifest(ctx)
+    require(not ctx.state["web"].get("sources_pending"), "请先完成采集来源同步")
+    require(not (base / "mysql-rollback.json").exists(), "请先完成 MySQL 证书轮换")
+    require((base / "trust.pem").is_file(), "缺少 Web 信任链")
+    require(not output("docker", "ps", "-q", "--filter", "label=com.docker.compose.project=" + name(ctx)),
+            "容器仍在运行，请先执行 bin/stop")
+    require(output("systemctl", "show", "-p", "ActiveState", "--value", manifest(ctx)[3].name) == "inactive",
+            "边缘服务尚未停机")
+    deployed(ctx)
     return [base / "trust.pem", state / "revoked.json"]
+
+
+def backup_metadata(ctx):
+    return dict(host_key=host_identity.verified())
+
+
+def restore_check(ctx, old_root, system):
+    check_config(ctx)
+    ctx.recovery_host = host_identity.confirm(ctx.restore_metadata["host_key"])
+    data = ctx.restore_data
+    app = data / "app"
+    info = json.loads((app / "registration.json").read_bytes())
+    access = json.loads((app / "access.json").read_bytes())
+    validate(ctx, info, access)
+    web = ctx.state["web"]
+    require(info.get("confirmed") and not info.get("removed") and not ctx.config.get("token"))
+    require(web["site"] == access["client_id"] and web["host"] == access["CUBE_INTERNAL_HOST"])
+    require(not web.get("removing") and not web.get("sources_pending"))
+    if ctx.kind == "usage":
+        require(web.get("initialized") and (data / "cluster/applications.json").is_file())
+    for key in ("files", "data_keys", "dirs"):
+        for path, expected in web[key].items():
+            relative = Path(path).relative_to(old_root / "data")
+            require(".." not in relative.parts)
+            staged = data / relative
+            if key == "dirs":
+                require(staged.is_dir() and staged.resolve() == staged)
+            else:
+                require(digest(staged) == expected, "Web 配置或凭据不符 " + str(relative))
+    for path in manifest(ctx):
+        require(path.resolve() == path and not path.exists(), "Web 系统路径已有内容 " + str(path))
+    for user, record in web["users"].items():
+        require(re.fullmatch(r"(?:ce-[a-f0-9]{20}|cu[a-f0-9]{16}c[1-9][0-9]{0,2})", user))
+        try:
+            pwd.getpwnam(user)
+        except KeyError:
+            pass
+        else:
+            raise ValueError("Web 服务用户已存在 " + user)
+        if "home" in record:
+            home = Path("/home") / user
+            require(not home.exists() and home.resolve() == home, "采集用户目录已存在")
+    base, state, *_ = manifest(ctx)
+    trust = system / base.relative_to("/") / "trust.pem"
+    ssl.create_default_context(cafile=str(trust))
+    cutoff = system / state.relative_to("/") / "revoked.json"
+    if cutoff.exists():
+        require(isinstance(json.loads(cutoff.read_bytes()), dict))
+    if shutil.which("docker") and Path("/run/docker.sock").exists():
+        inspect_docker(ctx, {})
+
+
+def restore(ctx, old_root, system):
+    # Account IDs, directory inodes and Compose bind sources are local to the new machine.
+    web = ctx.state["web"]
+    dirs = [str(ctx.data / Path(p).relative_to(old_root / "data")) for p in web["dirs"]]
+    keys = {str(ctx.data / Path(p).relative_to(old_root / "data")): h for p, h in web["data_keys"].items()}
+    web.update(users={}, system={}, hashes={}, files={}, mounts={}, data_keys=keys,
+               dirs={path: stamp(Path(path)) for path in dirs})
+    base, state, *_ = manifest(ctx)
+    base.mkdir(parents=True, mode=0o700)
+    put(base / "trust.pem", (system / base.relative_to("/") / "trust.pem").read_text(), 0o644)
+    web["system"][str(base)] = stamp(base)
+    cutoff = system / state.relative_to("/") / "revoked.json"
+    if cutoff.exists():
+        put(ctx.data / "restore-revoked.json", cutoff.read_text())
+    ctx.state.pop("previous", None)
+    ctx.state["recovery_pending"] = True
+    ctx.state["recovery_host"] = ctx.recovery_host

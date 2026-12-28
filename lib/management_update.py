@@ -213,7 +213,7 @@ def stamp(ctx):
 
 
 def apply(ctx, previous):
-    # The backup has stopped all writers. Preserve the state and code until checks pass.
+    # The upgrade has stopped all writers. Preserve the state and code until checks pass.
     old = copy.deepcopy(ctx.state)
     root = Path(ctx.stage.name)
     undo = Undo(root)

@@ -44,8 +44,9 @@ def target(ctx):
                 files[section + "." + key] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
     digest = hashlib.sha256()
     folders = [ctx.root / "lib" / ("web.py" if kind in IMAGES else kind + ".py")]
+    folders.append(ctx.root / "lib/host_identity.py")
     if kind == "management":
-        folders += [ctx.root / "lib/management_update.py", ctx.root / "lib/migrate.py", ctx.root / "templates/management",
+        folders += [ctx.root / "lib/management_update.py", ctx.root / "lib/management_recovery.py", ctx.root / "lib/migrate.py", ctx.root / "templates/management",
                     ctx.root / "migrations/portal"]
     elif kind in IMAGES:
         folders.append(ctx.root / "templates/web")
@@ -65,7 +66,7 @@ def describe(ctx, previous):
     if ctx.state.get("status") not in ("running", "stopped"):
         return "恢复" if ctx.state.get("status") == "removed" else "首装"
     if not previous:
-        return "旧版本首次核对，备份并更新"
+        return "旧版本首次核对，更新前请手动备份"
     changes = []
     for attr in ("versions", "images", "revisions", "files"):
         old, new = previous.get(attr, {}), ctx.target[attr]

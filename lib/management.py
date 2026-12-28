@@ -24,6 +24,9 @@ PROJECTS = {"auth": ["postgresql", "server", "worker"], "ldap": ["ldap"]}
 RADIUS = Path("/etc/cube-bmc")
 SYSTEMD = Path("/etc/systemd/system")
 PG_CONF = Path("/etc/postgresql")
+# postgres must never need traversal rights on /root or on the Toolkit directory.
+PG_MOUNT = Path("/var/lib/cubeportalpg")
+PG_MOUNT_UNIT = "var-lib-cubeportalpg.mount"
 LABEL = "org.cube.instance"
 PORT = "15432"
 CA = Path("/usr/local/share/ca-certificates/cube.crt")
@@ -167,7 +170,7 @@ def render(ctx, dest=None):
             )
 
 
-def check(ctx):
+def check_environment(ctx):
     cfg = ctx.config
     for key, fields in {
         "site": "management_ip internal_domain external_domain transport host_suffix",
@@ -239,6 +242,10 @@ def check(ctx):
             cache,
             "--offline",
         )
+
+
+def check(ctx):
+    check_environment(ctx)
     if not ctx.state.get("management_ready"):
         render(ctx)
     if ctx.state.get("management_ready"):
@@ -250,14 +257,14 @@ def check(ctx):
         empty_host(ctx)
 
 
-def empty_host(ctx):
+def empty_host(ctx, *, restoring=False):
     # Fixed names are part of SSO/Portal's operational interface.
     paths = [
         LAB,
         CA,
         RADIUS,
-        ctx.data / "lab",
-        ctx.data / "portal-pg",
+        PG_MOUNT,
+        SYSTEMD / PG_MOUNT_UNIT,
         NGINX / "public.conf",
         Path("/etc/sssd/sssd.conf"),
         Path("/etc/sudoers.d/cube-full"),
@@ -266,6 +273,8 @@ def empty_host(ctx):
         Path("/var/lib/misc/group.db"),
         Path(f"/run/postgresql/.s.PGSQL.{PORT}"),
     ]
+    if not restoring:
+        paths.extend([ctx.data / "lab", ctx.data / "portal-pg"])
     paths.extend(NGINX / name for name in SITES)
     for folder in (
         "/etc",
@@ -309,8 +318,8 @@ def empty_host(ctx):
         verify_projects(ctx, fresh=True)
 
 
-def prepare(ctx):
-    if "core_ids" in ctx.state:
+def prepare(ctx, *, restoring=False):
+    if not restoring and "core_ids" in ctx.state:
         return
     packages = [
         "docker.io",
@@ -364,7 +373,7 @@ def prepare(ctx):
             os.umask(old)
     run("systemctl", "enable", "--now", "docker", "nginx", "ssh")
     run("docker", "compose", "version")
-    empty_host(ctx)
+    empty_host(ctx, restoring=restoring)
 
 
 def projects(ctx):
@@ -496,6 +505,10 @@ def config_id(ctx, config=None):
 
 
 def verify(ctx):
+    if ctx.state.get("recovery_pending"):
+        import host_identity
+        require(ctx.state["host_key"] == host_identity.verified(),
+                "管理机 SSH 主机密钥已变化，请检查恢复目标")
     base = ctx.data / "lab"
     require(
         ctx.state.get("management_config", config_id(ctx)) in {config_id(ctx), config_id(ctx, getattr(ctx, "previous_config", None))},
@@ -525,8 +538,9 @@ def verify(ctx):
         require(path.resolve() == path and not path.is_mount(), "管理数据目录发生变更")
     require(ctx.state["core_ids"]["management"] == ctx.instance, "管理 UUID 不符")
     if ctx.state.get("pg_version"):
+        verify_pg_mount(ctx)
         require(
-            (ctx.data / "portal-pg/PG_VERSION").read_text().strip()
+            (ctx.data / "portal-pg/db/PG_VERSION").read_text().strip()
             == ctx.state["pg_version"],
             "Portal 数据库主版本不符",
         )
@@ -534,7 +548,7 @@ def verify(ctx):
             "pg_conftool", ctx.state["pg_version"], "cube", "show", "data_directory"
         )
         require(
-            pg.split("=", 1)[1].strip(" '") == str(ctx.data / "portal-pg"),
+            pg.split("=", 1)[1].strip(" '") == str(PG_MOUNT / "db"),
             "Portal 数据库目录不符",
         )
     verify_projects(ctx)
@@ -725,11 +739,54 @@ def pg_unit(ctx):
     return "postgresql@" + ctx.state["pg_version"] + "-cube.service"
 
 
+def pg_files(ctx, version):
+    source = str(ctx.data / "portal-pg")
+    require(re.fullmatch(r"[0-9]+", version) and source.startswith("/") and
+            not re.search(r"[\\\x00-\x1f]", source), "PostgreSQL 路径或版本无效")
+    return {
+        SYSTEMD / PG_MOUNT_UNIT: (
+            "[Unit]\nDescription=Cube Portal database bind mount\n"
+            "[Mount]\nWhat=" + source.replace("%", "%%") +
+            "\nWhere=" + str(PG_MOUNT) + "\nType=none\nOptions=bind\n"
+        ),
+        SYSTEMD / ("postgresql@" + version + "-cube.service.d/cube.conf"): (
+            "[Unit]\nBindsTo=" + PG_MOUNT_UNIT + "\nAfter=" + PG_MOUNT_UNIT + "\n"
+        ),
+    }
+
+
+def verify_pg_mount(ctx):
+    source = ctx.data / "portal-pg"
+    require(source.resolve() == source and PG_MOUNT.resolve() == PG_MOUNT and
+            source.samefile(PG_MOUNT) and not (source / "db").is_symlink(),
+            "Portal 数据库挂载归属不符")
+    for path, content in pg_files(ctx, ctx.state["pg_version"]).items():
+        require(path.resolve() == path and path.read_text() == content,
+                "Portal 数据库挂载配置不符")
+
+
+def mount_pg(ctx, version):
+    source = ctx.data / "portal-pg"
+    require(source.resolve() == source, "数据库目录含符号链接")
+    source.mkdir(mode=0o700, exist_ok=True)
+    source.chmod(0o711)
+    require(not PG_MOUNT.exists() and not PG_MOUNT.is_symlink(), "数据库挂载点已存在")
+    PG_MOUNT.mkdir(mode=0o700)
+    for path, content in pg_files(ctx, version).items():
+        require(path.resolve() == path and not path.exists(), "数据库挂载单元已存在或路径异常")
+        if path.parent != SYSTEMD:
+            run("install", "-d", "-m755", path.parent)
+        write(path, content, 0o644)
+    run("systemctl", "daemon-reload")
+    # Also remount after a reboot while start.conf is manual (recovery/removal).
+    run("systemctl", "add-wants", "multi-user.target", PG_MOUNT_UNIT)
+    run("systemctl", "start", PG_MOUNT_UNIT)
+    require(source.samefile(PG_MOUNT), "Portal 数据库未挂载")
+
+
 def database(ctx):
     # Independently managed PostgreSQL cluster. Portal uses Unix peer authentication.
-    ctx.data.parent.chmod((ctx.data.parent.stat().st_mode & 0o777) | 0o011)
-    ctx.data.chmod(0o711)
-    pg = ctx.data / "portal-pg"
+    pg = PG_MOUNT / "db"
     version = ctx.state.get("pg_version")
     if not version:
         version = str(
@@ -738,6 +795,7 @@ def database(ctx):
                 for p in Path("/usr/lib/postgresql").glob("*/bin/postgres")
             )
         )
+        mount_pg(ctx, version)
         require(not pg.exists(), "拒绝接管已有 PostgreSQL 目录")
         run(
             "pg_createcluster",
@@ -751,6 +809,7 @@ def database(ctx):
         )
         ctx.state["pg_version"] = version
         ctx.save()
+    verify_pg_mount(ctx)
     run("pg_conftool", version, "cube", "set", "listen_addresses", "")
     run("systemctl", "daemon-reload")
     run("systemctl", "start", pg_unit(ctx))
@@ -1078,7 +1137,7 @@ def up(ctx):
     ctx.state["management_config"] = config_id(ctx)
     ctx.state["management_dirs"] = {
         str(ctx.data / d): stamp(ctx.data / d)
-        for d in ("lab", "lab/auth", "lab/auth/database", "lab/ldap", "portal-pg")
+        for d in ("lab", "lab/auth", "lab/auth/database", "lab/ldap", "portal-pg", "portal-pg/db")
     }
     ctx.state["compose_hashes"] = {
         str(folder / "compose.yaml"): digest(folder / "compose.yaml")
@@ -1165,6 +1224,9 @@ def start(ctx):
     removed = ctx.state.get("status") == "removed"
     if removed:
         restore_integrations(ctx)
+    recovering = ctx.state.get("recovery_pending")
+    if recovering:
+        reload_nginx()
     run("systemctl", "start", pg_unit(ctx))
     actual = run(
         "runuser",
@@ -1181,7 +1243,7 @@ def start(ctx):
         "show data_directory",
         cwd="/",
     )
-    require(actual == str(ctx.data / "portal-pg"), "Portal 实际数据库路径与登记不符")
+    require(actual == str(PG_MOUNT / "db"), "Portal 实际数据库路径与登记不符")
     compose("auth", LAB / "auth", "up", "-d")
     run(
         "python3",
@@ -1197,15 +1259,21 @@ def start(ctx):
             )
         elif removed:
             compose("cube-bmc-radius", RADIUS, "create")
-    if removed:
+    if removed or recovering:
         run("systemctl", "enable", *units(ctx))
     run("systemctl", "start", *units(ctx))
-    if removed and not ctx.state.get("ssh_restored"):
+    if (removed or recovering) and not ctx.state.get("ssh_restored"):
         wait_portal(ctx)
         install_ssh(ctx)
         ctx.state["ssh_restored"] = True
         ctx.save()
     health(ctx)
+    if recovering:
+        write(PG_CONF / ctx.state["pg_version"] / "cube/start.conf", "auto\n", 0o644)
+        run("systemctl", "daemon-reload")
+        ctx.state.pop("recovery_pending")
+        ctx.state.pop("ssh_restored", None)
+        ctx.save()
     if removed:
         ctx.state["sites"]["internal.conf"] = ctx.state.pop("restoring_internal")
         ctx.state.pop("restoring")
@@ -1303,23 +1371,28 @@ def assert_databases_stopped(ctx):
         == "inactive",
         "Portal PostgreSQL 尚未停止，拒绝冷备份",
     )
-    for path in (ctx.data / "portal-pg", ctx.data / "lab/auth/database"):
+    for path in (ctx.data / "portal-pg/db", ctx.data / "lab/auth/database"):
         require(
             not (path / "postmaster.pid").exists(),
             "数据库仍在运行或存在未清理的 PID 文件",
         )
     if ctx.state["status"] != "removed":
-        require(
-            run(
-                "docker",
-                "inspect",
-                sso_name(ctx, "postgresql"),
-                "--format",
-                "{{.State.Running}}",
-            )
-            == "false",
-            "SSO PostgreSQL 尚未停止，拒绝冷备份",
-        )
+        for services in PROJECTS.values():
+            for service in services:
+                name = sso_name(ctx, service)
+                require(run("docker", "inspect", name, "--format", "{{.State.Running}}") == "false",
+                        "SSO " + ("PostgreSQL" if service == "postgresql" else service)
+                        + " 尚未停止，拒绝冷备份")
+        if ctx.config["bmc"]["enabled"]:
+            require(run("docker", "inspect", radius_name(), "--format", "{{.State.Running}}") == "false",
+                    "RADIUS 尚未停止，拒绝冷备份")
+        # Stopping an Accept=yes socket does not terminate existing request units.
+        # Do not interrupt a credential rotation or an account transaction.
+        writers = [name.replace("@.", "@*.") for name in ctx.state.get("managed_units", {})]
+        if writers:
+            active = run("systemctl", "list-units", "--no-legend", "--no-pager", "--plain",
+                         "--state=active,activating,deactivating,reloading", *writers)
+            require(not active, "仍有管理端服务或请求未结束，请待其完成后重新备份")
 
 
 def backup_paths(ctx):
@@ -1327,65 +1400,24 @@ def backup_paths(ctx):
     require(ctx.state.get("management_ready"), "请先完成管理端安装")
     verify(ctx)
     assert_databases_stopped(ctx)
-    paths = [
-        PG_CONF / ctx.state["pg_version"] / "cube",
-        Path("/usr/local/lib/cube-policy/registered.json"),
-        Path("/usr/local/lib/cube-policy/applications.json"),
-        CA,
-    ]
-    paths.extend(
-        Path("/etc") / name
-        for name in (
-            "cube-addresses.yaml",
-            "cube-policy",
-            "cube-links",
-            "cube-node",
-            "cube-telemetry",
-        )
-    )
-    paths.extend(
-        Path("/var/lib") / name
-        for name in (
-            "cube-policy",
-            "cube-check",
-            "cube-links",
-            "cube-bindings",
-            "cube-replica",
-            "cube-roles",
-            "cube-addresses",
-        )
-    )
-    if ctx.config["bmc"]["enabled"]:
-        paths.append(RADIUS)
-    if ctx.state["status"] != "removed":
-        paths.extend(NGINX / name for name in SITES)
-        paths.extend(
-            NGINX.parent / name
-            for name in ("cube-web.inc", "cube-brand.inc", "cube-jwks.inc")
-        )
-        paths.extend(SYSTEMD / name for name in ctx.state["managed_units"])
-    for path in list(paths):
-        if path.is_symlink():
-            private = Path("/var/lib/private/cube-roles")
-            require(
-                path == Path("/var/lib/cube-roles") and path.resolve() == private,
-                "备份路径异常 " + str(path),
-            )
-            paths.append(private)
-    # Provisioned forced-command keys. Do not follow collector data bind mounts.
-    for row in Path("/etc/passwd").read_text().splitlines():
-        user, _, _, _, label, home, _ = row.split(":")
-        match = re.fullmatch(r"Cube enrollment c([1-9][0-9]{0,2})", label)
-        if match:
-            n = match[1]
-            if (user, home) in {
-                ("cube-watch" + n, "/var/lib/cube-watch" + n),
-                ("usage" + n, "/home/usage" + n),
-            }:
-                key = Path(home) / ".ssh/authorized_keys"
-                require(key.resolve() == key, "接入账号密钥路径异常")
-                paths.append(key)
-    return paths
+    from management_recovery import backup_files
+    return backup_files(ctx)
+
+
+def backup_metadata(ctx):
+    from management_recovery import metadata
+    return metadata(ctx)
+
+
+def restore_check(ctx, old_root, system):
+    from management_recovery import check_restore
+    check_restore(ctx, old_root, system, ctx.restore_data)
+
+
+def restore(ctx, old_root, system):
+    from management_recovery import recover
+    recover(ctx, old_root, system)
+
 
 def preflight(ctx, previous):
     import management_update

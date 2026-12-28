@@ -3,6 +3,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
+import json
 import unittest
 from unittest.mock import patch, Mock
 import uuid
@@ -88,6 +89,79 @@ class ComputeTest(unittest.TestCase):
         self.assertTrue((self.folder / a["instance"] / "state").exists())
         self.sync([])
         self.assertEqual(list(compute.UNITS.iterdir()), [])
+
+    def test_restore_recreates_collector_units_for_new_toolkit_root(self):
+        c = self.ctx
+        old = self.folder / "old"
+        tree = self.folder / "extracted"
+        site = self.site()
+        instance = site["instance"]
+        mapped = self.folder / "host"
+        mapped.mkdir()
+        (mapped / "etc").mkdir()
+        (mapped / "etc/passwd").write_text("root:x:0:0::/root:/bin/bash\n")
+        for name in ("BASE", "NODE", "BINDINGS", "LABEL", "PUSH", "TELEMETRY", "CA", "ADDRESS", "SSSD", "AUTH"):
+            self.enterContext(patch.object(compute, name, mapped / name))
+        c.data = self.folder / "restored/data"
+        c.runtime = self.folder / "restored/runtime"
+        c.runtime.mkdir(parents=True)
+        c.restore_data = tree / "data"
+        self.enterContext(patch.object(compute, "ETC", []))
+        self.enterContext(patch.object(compute.host_identity, "confirm", return_value="fresh"))
+        self.enterContext(patch.object(compute, "local_bindings", return_value={}))
+        self.enterContext(patch.object(compute, "Path", side_effect=lambda path:
+                                       mapped / str(path).lstrip("/") if str(path).startswith("/") else Path(path)))
+        c.restore_metadata = dict(host_key="pin", linkkey="test", local={}, overrides={})
+        c.state = dict(status="stopped", collector_units=[f"cube-collect-{instance}.service"])
+        def saved(path, text):
+            out = tree / path.relative_to("/")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text)
+        for name in compute.CACHE:
+            if name not in ("cube-compute", "bindings"):
+                saved(compute.BASE / name, "sample")
+        for path in (compute.NODE, compute.BASE / "instance", compute.BINDINGS / "instance"):
+            saved(path, c.instance)
+        for path in (compute.BASE / "client", compute.TELEMETRY):
+            saved(path, "a" * 64)
+        for path in (compute.CA, compute.ADDRESS, compute.PUSH / "tunnel.sha"):
+            saved(path, "example")
+        saved(compute.PUSH / "node", "1")
+        saved(compute.LABEL, "c1")
+        saved(compute.PUSH / "hosts", "management.example.org " + site["host_key"])
+        saved(compute.SSSD, "ldap_default_authtok = sample")
+        saved(compute.BASE / "bindings/node.py", "sample")
+        saved(compute.BASE / "cube-compute/join/forward.service",
+              (self.folder / "compute/cube-compute/join/forward.service").read_text())
+        spool = Path(instance) / "state/spool"
+        (c.restore_data / spool).parent.mkdir(parents=True)
+        (c.restore_data / spool).write_text("unpublished")
+        (c.restore_data / "install.py").write_text('recovery = "root"')
+        c.config = dict(installer_sha256=compute.digest(c.restore_data / "install.py"))
+        compute.restore_check(c, old, tree)
+        self.assertFalse(compute.BASE.exists())
+        c.restore_data.rename(c.data)
+
+        def simulate_tar(cmd, **kw):
+            if cmd[0] == "tar":
+                cmd[2].touch()
+        with patch.object(compute.sp, "run", side_effect=simulate_tar):
+            compute.restore(c, old, tree)
+        self.assertTrue(c.state["recovery_pending"])
+        self.assertFalse((compute.PUSH / "tunnel.sha").exists())
+        self.assertEqual(list(compute.UNITS.iterdir()), [])
+        self.assertEqual(json.loads((c.data / "restore-node.json").read_bytes())["config"]["id"], "c1")
+        c.recovery_management = site["host_key"]
+        with patch.object(compute, "api", return_value=dict(id="c1", collectors=[site])):
+            compute.unchanged(c)
+        self.assertEqual((c.data / spool).read_text(), "unpublished")
+        self.assertEqual((c.data / instance / "password").read_text(), site["collector"])
+        self.assertIn(str(c.data / instance), (c.data / instance / "env").read_text())
+        self.assertEqual(len(c.state["collector_units"]), 2)
+        for unit in c.state["collector_units"]:
+            body = (compute.UNITS / unit).read_text()
+            self.assertIn(str(c.data / instance), body)
+            self.assertNotIn(site["collector"], body)
 
     def test_account_restore_checks_both_files(self):
         target = self.folder / "common-account"

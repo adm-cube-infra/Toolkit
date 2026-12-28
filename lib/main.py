@@ -11,7 +11,6 @@ import shutil
 import subprocess as sp
 import sys
 import tempfile
-import time
 import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -23,7 +22,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 import release
 import distribution
 
-STORE = Path("/var/lib/cube")
+import archive
 WEB = ("usage", "ai", "overleaf")
 
 
@@ -65,11 +64,14 @@ def stamp(path):
 
 
 class Context:
-    def __init__(self, action):
+    def __init__(self, action, restore_from=None):
         self.root = ROOT
         self.action = action
+        require(not os.path.lexists(ROOT / "runtime/restore.pending"), "上次恢复未完成，禁止启动")
+        require(re.fullmatch(r"/[a-zA-Z0-9._/-]+", str(ROOT)), "Toolkit 路径仅支持英文、数字、点、连字符和下划线")
         self.runtime = ROOT / "runtime"
-        self.file = ROOT / "config.yaml"
+        source = restore_from or ROOT
+        self.file = source / "config.yaml"
         require(
             self.file.is_file()
             and not self.file.is_symlink()
@@ -96,11 +98,12 @@ class Context:
                 "门户必须为 HTTPS 站点根地址",
             )
         self.arch = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
-        self.data = STORE / self.instance
+        self.data = ROOT / "data"
         require(self.runtime.resolve() == self.runtime, "runtime 路径异常")
-        self.runtime.mkdir(mode=0o700, exist_ok=True)
-        self.runtime.chmod(0o700)
-        self.record = self.runtime / "state.json"
+        if not restore_from:
+            self.runtime.mkdir(mode=0o700, exist_ok=True)
+            self.runtime.chmod(0o700)
+        self.record = source / "runtime/state.json"
         require(not self.record.is_symlink(), "状态文件不可为链接")
         self.state = json.loads(self.record.read_text()) if self.record.exists() else {}
         self.previous_config = copy.deepcopy(self.state.get("installed_config", release.config(self)))
@@ -127,7 +130,8 @@ class Context:
             root=str(ROOT),
             portal=c.get("portal") if self.kind != "management" else None,
         )
-        self.verify()
+        if not restore_from:
+            self.verify()
 
     def verify(self):
         guard_path(self.data)
@@ -148,7 +152,6 @@ class Context:
     def register(self):
         if self.state:
             return
-        STORE.mkdir(mode=0o755, parents=True, exist_ok=True)
         self.data.mkdir(mode=0o700)
         self.state.update(
             identity=self.identity,
@@ -212,41 +215,17 @@ class Context:
         self.verify()
         self.module.lifecycle(self, op)
 
-    def backup(self, hold=False):
-        require(self.state["status"] in ("running", "stopped", "removed"), "未完成部署")
+    def backup(self):
+        require(self.state["status"] in ("running", "stopped"), "请先完成部署")
         if hasattr(self.module, "verify"):
             self.module.verify(self)
-        dest = ROOT / "backups"
-        require(not dest.is_symlink(), "备份路径异常")
-        dest.mkdir(mode=0o700, exist_ok=True)
-        archive = dest / f"{self.instance}-{time.time_ns()}.tar"
-        tmp = archive.with_suffix(".partial")
         restart = self.state["status"] == "running"
         try:
             if restart:
                 self.lifecycle("stop")
-            paths = [self.data, self.file, self.record]
-            if hasattr(self.module, "backup_paths"):
-                paths += self.module.backup_paths(self)
-            sp.run(
-                [
-                    "tar",
-                    "--acls",
-                    "--xattrs",
-                    "--numeric-owner",
-                    "-cf",
-                    tmp,
-                    "-C",
-                    "/",
-                    *[str(p.relative_to("/")) for p in paths if p.exists()],
-                ],
-                check=True,
-            )
-            sp.run(["tar", "-tf", tmp], stdout=sp.DEVNULL, check=True)
-            tmp.rename(archive)
-            print("冷备份", archive)
+            archive.create(self)
         finally:
-            if restart and (not hold or not archive.exists()):
+            if restart:
                 self.lifecycle("start")
 
     def purge(self):
@@ -279,6 +258,9 @@ class Context:
 
     def execute(self):
         op = self.action
+        if self.state.get("recovery_pending"):
+            require(op in ("check", "plan", "up") and self.config == self.previous_config
+                    and release.target(self) == self.state["applied"], "恢复后请先使用原配置执行 bin/up")
         m = self.module
         s = self.state
         if op == "build":
@@ -330,13 +312,14 @@ class Context:
                     self.save()
                     print("配置更新完成")
                     return
-                desired = self.config
-                try:
-                    self.config = self.previous_config
-                    self.backup(hold=self.kind == "management")
-                finally:
-                    self.config = desired
-                print("备份已校验，应用更新", flush=True)
+                print("更新不会自动冷备，请在变更前手动执行 bin/backup", flush=True)
+                if self.kind == "management" and s["status"] == "running":
+                    desired = self.config
+                    try:
+                        self.config = self.previous_config
+                        self.lifecycle("stop")
+                    finally:
+                        self.config = desired
                 m.update(self, previous)
                 s["previous"] = before
             else:
@@ -404,6 +387,15 @@ class Context:
 def main():
     os.umask(0o077)
     require(os.getuid() == 0, "需要 root")
+    if sys.argv[1:2] == ["rekey-hosts"]:
+        import rekey
+        with open("/run/cube-toolkit.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return rekey.run(Context("rekey-hosts"), sys.argv[2:])
+    if sys.argv[1:2] == ["restore"]:
+        with open("/run/cube-toolkit.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return archive.restore(ROOT, Context, stamp, sys.argv[2:])
     require(len(sys.argv) == 2, "用法 bin/<命令>")
     action = sys.argv[1]
     if action == "init":

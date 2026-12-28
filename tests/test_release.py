@@ -44,10 +44,10 @@ class PlanTest(unittest.TestCase):
         self.case.execute("plan")
         self.assertEqual(self.initial.record.read_bytes(), before)
         self.case.execute("up")
-        self.assertEqual(self.events, ["check", "check", "stop", "start", "updated"])
+        self.assertEqual(self.events, ["check", "check", "updated"])
         self.case.execute("up")
         self.assertEqual(self.events[-1], "unchanged")
-        self.assertEqual(len(list((self.case.root / "backups").glob("*.tar"))), 1)
+        self.assertEqual(len(list((self.case.root / "backups").glob("*.tar"))), 0)
 
     def test_no_token(self):
         self.assertNotIn("temporary", self.initial.record.read_text())

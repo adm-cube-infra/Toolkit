@@ -10,9 +10,9 @@
 
 直连 SSH 复用系统 sshd 和同一套 PAM 规则。安装不会改写原有监听范围。需要双栈时，先在受信网段分别放行 IPv4、IPv6，再用 `sshd -T | grep -E '^(addressfamily|listenaddress) '` 检查配置，`ss -lntp` 核对实际监听。保留控制台，分别用 `ssh -4`、`ssh -6` 验证授权成功和无授权拒绝。地址变化后重新测试。Tunnel 专用 sshd 保持监听 127.0.0.1，禁止把 2222 暴露给主机网络。LDAPS、策略下发和注册仍需内网 IPv4。
 
-管理端使用 DNS 模式时，先在门户的节点登记页查看下一台节点的域名。在管理机上执行 `getent ahostsv4 server1.internal.example.org | awk '{print $1}' | sort -u`，把示例域名换成页面显示的值。结果应只有待登记的内网 IPv4。解析缺失或返回不同地址时不会签发令牌，修正 DNS 或测试环境的 hosts 后再登记。
+先为目标节点选择内网域名，例如 `gpu-a.example.edu`，与节点编号无关。在管理机上执行 `getent ahostsv4 server1.internal.example.org | awk '{print $1}' | sort -u`，把示例域名换成实际值。结果应只有待登记的内网 IPv4。解析缺失或返回不同地址时不会签发令牌，修正 DNS 或测试环境的 hosts 后再登记。
 
-1. 用 IAM 超级管理员在门户「授权管理 → 应用管理 → 计算节点接入」添加计算节点，填写名称、内网 IP，按需指定 UUID。下载配置，安全复制到节点的 /root/config.yaml。节点只访问内网门户，不需要 Web HTTPS 私钥。
+1. 用 IAM 超级管理员在门户「授权管理 → 应用管理 → 计算节点接入」添加计算节点，填写节点名称和自选内网完整域名，核对管理机解析出的唯一 IPv4。外网 SSH 可指定同一 Cloudflare 区域内的另一个域名，也可等开通时填写。按需指定 UUID。下载配置，安全复制到节点的 /root/config.yaml。节点只访问内网门户，不需要 Web HTTPS 私钥。
 2. 在目标节点执行下方命令。安装器先对照配置校验 SHA256，使用管理端发布的接入包。Debian 软件源须可用。不要把令牌作为命令行参数或写入日志。
 3. 在门户核对完整 UUID、IP 和主机指纹，确认启用。先使用受限测试账号验证无授权拒绝，再授予此节点的 SSH 权限，测试登录与 sudo 边界。保留应急登录通道。
 

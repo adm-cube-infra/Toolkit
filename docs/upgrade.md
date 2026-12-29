@@ -63,3 +63,13 @@ bin/status
 - [管理端及数据库迁移](management.md#在役管理机升级)
 - [计算节点与接入包](compute.md#在役更新)
 - [业务实例与镜像回滚](web.md#在原目录更新版本)
+
+### 已安装首版 RC15 的目录
+
+RC15 以同名签名标签重发。仅当本地 `git rev-parse refs/tags/v0.1.0-rc.15` 仍为首版标签对象 `4fa220d4aac90254d49da7d4e4ccc7c5eeb92ab5` 时，在各 Toolkit 目录执行以下命令，再按上文检查计划并升级。首次部署可以直接选版。
+
+```bash
+git update-ref -d refs/tags/v0.1.0-rc.15 4fa220d4aac90254d49da7d4e4ccc7c5eeb92ab5
+bin/select-version v0.1.0-rc.15
+bin/plan
+```

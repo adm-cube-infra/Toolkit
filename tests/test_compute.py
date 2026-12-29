@@ -14,6 +14,21 @@ import compute
 
 
 class ComputeTest(unittest.TestCase):
+    def test_adopted_home_and_shell_round_trip(self):
+        rows = ("aa@cube::1001:1001::/data/home/aa:/usr/bin/bash:\n"
+                "bb@cube::1002:1002::/home/bb:/bin/zsh:\n"
+                "cc@cube::22001:22001::/home/cube-cc-22001::\n")
+        with patch.object(compute.sp, "check_output", return_value=rows):
+            saved = compute.overrides()
+            self.assertEqual(saved["aa"], ["1001", "1001", "/data/home/aa", "/usr/bin/bash"])
+            self.assertEqual(saved["cc"], ["22001", "22001", "/home/cube-cc-22001"])
+            compute.restore_overrides(saved)
+            commands = [c.args[0] for c in compute.sp.run.call_args_list
+                        if c.args[0][0] == "sss_override"]
+            self.assertEqual(commands[0][-2:], ["-s", "/usr/bin/bash"])
+            self.assertEqual(commands[1][-2:], ["-s", "/bin/zsh"])
+            self.assertNotIn("-s", commands[2])
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

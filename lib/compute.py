@@ -27,7 +27,9 @@ FIXED = [
     "cube-links-recover.timer",
     "cube-addresses.timer",
 ]
+AUTH_STACK = "pam.d/common-auth"
 ETC = [
+    AUTH_STACK,
     "nsswitch.conf",
     "pam.d/sshd",
     "pam.d/sudo",
@@ -295,6 +297,8 @@ def preflight(ctx, previous):
     require(not pending or pending == sha, "请先完成上一次更新的健康检查")
     if changed and not pending:
         for name in ETC:
+            if name == AUTH_STACK and name not in ctx.state["files"]:
+                continue  # RC12 did not yet manage common-auth.
             require(digest(Path("/etc") / name) == ctx.state["files"][name],
                     "登录配置已修改，请先核对 " + name)
     ctx.pending_installer = script, sha, changed
@@ -320,6 +324,12 @@ def update(ctx, previous):
     current = ctx.data / "install.py"
     require(installed_identity(ctx) == ctx.original_client, "节点凭据已变化")
     if changed and ctx.state.get("applied_installer") != sha:
+        if AUTH_STACK in ETC and AUTH_STACK not in ctx.state["files"]:
+            # Take the baseline only once, including across an interrupted adoption.
+            baseline = ctx.data / "before" / AUTH_STACK
+            if not baseline.exists():
+                baseline.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                shutil.copy2(Path("/etc") / AUTH_STACK, baseline)
         candidate = ctx.data / "update.py"
         write(candidate, script)
         print("使用原节点身份更新，请确认门户已进入维护并下发更新", flush=True)
@@ -382,6 +392,8 @@ def overrides():
                 and fields[2].isdigit() and fields[3].isdigit() and fields[5].startswith("/"),
                 "请复核 SSSD 本地身份映射")
         result[login] = [fields[2], fields[3], fields[5]]
+        if len(fields) > 6 and fields[6]:
+            result[login].append(fields[6])
     return result
 
 
@@ -479,6 +491,18 @@ def restore(ctx, old_root, system):
     installed_identity(ctx)
 
 
+def restore_overrides(saved):
+    for name, fields in saved.items():
+        require(len(fields) in (3, 4), "节点身份映射字段不完整")
+        uid, gid, home = fields[:3]
+        sp.run(["getent", "-s", "sss", "passwd", name + "@cube"], check=True, stdout=sp.DEVNULL)
+        args = ["sss_override", "user-add", name + "@cube", "-u", uid, "-g", gid, "-h", home]
+        if len(fields) == 4:
+            args.extend(["-s", fields[3]])
+        sp.run(args, check=True)
+    require(overrides() == saved, "身份覆盖恢复不一致")
+
+
 def activate_restore(ctx):
     # The normal enrollment client needs a transient ticket and changes the controller's
     # lifecycle state. Replay its pinned local install steps with the original credentials.
@@ -497,11 +521,7 @@ def activate_restore(ctx):
             for name in ("nss", "pam", "ssh"):
                 system("disable", "--now", "sssd-" + name + ".socket")
             system("restart", "sssd")
-            for name, (uid, gid, home) in payload["overrides"].items():
-                sp.run(["getent", "-s", "sss", "passwd", name + "@cube"], check=True, stdout=sp.DEVNULL)
-                sp.run(["sss_override", "user-add", name + "@cube", "-u", uid, "-g", gid, "-h", home],
-                       check=True)
-            require(overrides() == payload["overrides"], "身份覆盖恢复不一致")
+            restore_overrides(payload["overrides"])
         for script in ("configure", "services", "links"):
             sp.run(["bash", "cube-compute/join/" + script], cwd=BASE, check=True)
         ctx.state["files"] = {name: digest(Path("/etc") / name) for name in ETC}
@@ -545,6 +565,8 @@ def lifecycle(ctx, action):
         require(expected and digest(saved) == expected, "PAM 备份不符")
         system("disable", "--now", *units, "sssd", "cube-external", "cube-cloudflared")
         for name in ETC:
+            if name == AUTH_STACK and name not in ctx.state["files"]:
+                continue
             f = Path("/etc") / name
             old = ctx.data / "before" / name
             if old.exists():

@@ -115,6 +115,28 @@ class ManagementReleaseTest(unittest.TestCase):
         ctx.target["versions"] = {"SSO":"bb"}
         self.assertFalse(management.local_config_only(ctx, prior))
 
+    def test_ssh_password_upgrade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            config = base / "sshd"
+            config.write_text("original")
+            files = {str(config): management.m.digest(config)}
+            ctx = SimpleNamespace(state={"ssh_files": files})
+            undo = management.Undo(base)
+            with patch.object(management, "SSHD_PAM", config), patch.object(
+                management, "run", side_effect=lambda *args: config.write_text("updated")
+            ) as run:
+                config.write_text("custom")
+                with self.assertRaises(RuntimeError):
+                    management.ssh_password_policy(ctx, base, undo)
+                run.assert_not_called()
+                config.write_text("original")
+                management.ssh_password_policy(ctx, base, undo)
+                run.assert_called_once_with("python3", "-I", base / "cube-portal/management/ssh/password_policy.py")
+                self.assertEqual(files[str(config)], management.m.digest(config))
+                undo.restore()
+                self.assertEqual(config.read_text(), "original")
+
     def test_ldap_family_upgrade(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

@@ -18,6 +18,7 @@ from management import LAB, NGINX, RADIUS, SYSTEMD, require, run, write
 
 LOCAL = Path("/usr/local")
 LIB = LOCAL / "lib"
+SSHD_PAM = Path("/etc/pam.d/sshd")
 SSSD = Path("/etc/sssd/sssd.conf")
 JOIN = LOCAL / "share/cube-join"
 
@@ -181,7 +182,20 @@ def ldap_ipv4(undo):
     write(SSSD, "".join(sections), SSSD.stat().st_mode & 0o777)
 
 
+def ssh_password_policy(ctx, root, undo):
+    # Existing nodes already have the account helper. Avoid rerunning first boot
+    # and preserve the original ssh-before snapshot for future removal.
+    files = ctx.state["ssh_files"]
+    key = str(SSHD_PAM)
+    require(SSHD_PAM.is_file() and not SSHD_PAM.is_symlink()
+            and m.digest(SSHD_PAM) == files.get(key), "SSH 配置已变更，请人工核对 " + key)
+    undo.keep(SSHD_PAM)
+    run("python3", "-I", root / "cube-portal/management/ssh/password_policy.py")
+    files[key] = m.digest(SSHD_PAM)
+
+
 def install(ctx, root, undo, *, converting=False):
+    ssh_password_policy(ctx, root, undo)
     ldap_ipv4(undo)
     for prefix in ("cube-portal", "cube-sso", "cube-compute"):
         for src in (root / prefix).rglob("*"):

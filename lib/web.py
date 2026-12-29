@@ -456,43 +456,51 @@ def render_app(ctx, info, d):
     else:
         leaf.install(ctx, put, run)
         storage = leaf.root(ctx) / "data"
-        mongo = secret(app / "mongo-app")
-        root = secret(app / "mongo-root", 0o444)
-        require(mongo != root)
-        secret(app / "mongo-key")
-        os.chown(app / "mongo-key", 999, 999)
+        native = web.get("native_mongo")
+        mongo_url = "mongodb://mongo/sharelatex?replicaSet=overleaf"
+        if not native:
+            mongo = secret(app / "mongo-app")
+            root = secret(app / "mongo-root", 0o444)
+            require(mongo != root)
+            secret(app / "mongo-key")
+            os.chown(app / "mongo-key", 999, 999)
+            mongo_url = f"mongodb://leaf:{mongo}@mongo/sharelatex?replicaSet=overleaf"
         redis = secret(app / "redis-pass")
         put(app / "redis.conf", "requirepass " + redis + "\n", 0o444)
         db_env = dict(
-            OVERLEAF_MONGO_URL=f"mongodb://leaf:{mongo}@mongo/sharelatex?replicaSet=overleaf",
+            OVERLEAF_MONGO_URL=mongo_url,
             OVERLEAF_REDIS_HOST="redis",
             REDIS_HOST="redis",
             REDIS_PASSWORD=redis,
             OVERLEAF_REDIS_PASS=redis,
         )
         bindings["environment"] = db_env
-        services["mongo"] = service(
-            MONGO,
-            [
-                f"{storage}/mongo:/data/db",
-                f"{storage}/mongo-config:/data/configdb",
-                "./mongo-key:/mongo-key:ro",
-                "./mongo-root:/mongo-root:ro",
-                "./mongo-app:/mongo-app:ro",
-            ],
-            command=[
-                "--replSet",
-                "overleaf",
-                "--keyFile",
-                "/mongo-key",
-                "--bind_ip_all",
-                "--wiredTigerCacheSizeGB",
-                "0.3",
-            ],
-            environment=dict(
-                MONGO_INITDB_ROOT_USERNAME="root", MONGO_INITDB_ROOT_PASSWORD_FILE="/mongo-root"
-            ),
-        )
+        if native:
+            services["mongo"] = service(MONGO, [f"{storage}/mongo:/data/db", f"{storage}/mongo-config:/data/configdb"],
+                                        command=["--replSet", "overleaf", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.3"])
+        else:
+            services["mongo"] = service(
+                MONGO,
+                [
+                    f"{storage}/mongo:/data/db",
+                    f"{storage}/mongo-config:/data/configdb",
+                    "./mongo-key:/mongo-key:ro",
+                    "./mongo-root:/mongo-root:ro",
+                    "./mongo-app:/mongo-app:ro",
+                ],
+                command=[
+                    "--replSet",
+                    "overleaf",
+                    "--keyFile",
+                    "/mongo-key",
+                    "--bind_ip_all",
+                    "--wiredTigerCacheSizeGB",
+                    "0.3",
+                ],
+                environment=dict(
+                    MONGO_INITDB_ROOT_USERNAME="root", MONGO_INITDB_ROOT_PASSWORD_FILE="/mongo-root"
+                ),
+            )
         services["redis"] = service(
             REDIS,
             ["./redis.conf:/redis.conf:ro"],
@@ -532,6 +540,10 @@ def render_app(ctx, info, d):
             GIT_BRIDGE_PORT=8000,
         )
         local_env = (leaf.root(ctx) / "config/variables.env").read_text()
+        if web.get("importing"):
+            web["preserve_invite"] = True
+        if web.get("preserve_invite"):
+            env.pop("OVERLEAF_INVITE_TOKEN_SECRET")
         if not re.search(r"(?m)^[ \t]*(?:export[ \t]+)?OVERLEAF_HEADER_IMAGE_URL[ \t]*=", local_env):
             env["OVERLEAF_HEADER_IMAGE_URL"] = "/logo"
         # Base mounts, ports, Git Bridge and optional sandbox wiring come from
@@ -866,6 +878,11 @@ def allocate(ctx, d):
         ctx.state["web"] = dict(
             site=d["client_id"], host=hostname, ip=ip, ports=ports, users={}, dirs={}, system={}
         )
+        if ctx.kind == "overleaf":
+            ctx.state["web"]["native_mongo"] = True
+            if "standalone_dirs" in ctx.state:
+                ctx.state["web"]["dirs"] = ctx.state.pop("standalone_dirs")
+                ctx.state["web"]["importing"] = True
         ctx.save()
     web = ctx.state["web"]
     require(web["site"] == d["client_id"] and web["host"] == hostname and web["ip"] == ip)
@@ -1225,6 +1242,17 @@ def launch_leaf(ctx, info):
             roles:[{role:"dbOwner",db:"sharelatex"},{role:"clusterMonitor",db:"admin"}]});
         quit(0);
     """
+    web = ctx.state["web"]
+    if web.get("native_mongo"):
+        script = """
+            if (!db.hello().setName) {
+                if (IMPORTING) quit(1);
+                rs.initiate({_id:"overleaf",members:[{_id:0,host:"mongo:27017"}]});
+                quit(1);
+            }
+            if (db.hello().setName !== "overleaf" || !db.hello().isWritablePrimary) quit(1);
+            if (IMPORTING && !db.getSiblingDB("sharelatex").users.findOne()) quit(1);
+        """.replace("IMPORTING", "true" if web.get("importing") else "false")
     wait_for(
         lambda: (
             compose(
@@ -1234,6 +1262,12 @@ def launch_leaf(ctx, info):
         ),
         180,
     )
+    if web.get("importing"):
+        # Use the image's ownership verifier in a disposable container. Never
+        # persist adoption permission in Compose or the long-running web process.
+        compose(ctx, "run", "--rm", "-T", "--no-deps", "--entrypoint", "node",
+                "-e", "CUBE_ADOPT_INSTANCE_UUID=" + ctx.instance, "sharelatex",
+                "/overleaf/services/web/modules/server-ce-scripts/scripts/check-mongodb.mjs")
     proxy(ctx, info)
     compose(ctx, "up", "-d", "--no-build", "--pull", "never", "sharelatex", "git-bridge")
 
@@ -1300,6 +1334,8 @@ def remember(ctx, previous_images=None):
             )
         ],
     }[ctx.kind]
+    if web.get("native_mongo"):
+        keys = [k for k in keys if not k.startswith("app/mongo-")]
     web["data_keys"] = {str(ctx.data / key): digest(ctx.data / key) for key in keys}
     ctx.save()
 
@@ -1609,6 +1645,7 @@ def up(ctx, *, existing=None, previous_images=None, sources=None):
             compose(ctx, "up", "-d", "--pull", "never", "bindings")
         stage = "health"
         wait_for(lambda: healthy(ctx, d), 240 if ctx.kind == "overleaf" else 90)
+        web.pop("importing", None)
         if ctx.kind != "overleaf":
             proxy(ctx, info)
         # Compose reconciles the existing project without changing its network.

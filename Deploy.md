@@ -19,7 +19,7 @@
 | C1、C2 | [计算节点](docs/compute.md)，逐台登记 | 普通成员仅能进入授权节点，原本地账号和文件保持原归属 |
 | W 上的台账 | [Usage](docs/usage.md)，可先空载 | 加入来源后，节点出现新快照和历史采样 |
 | W 上的模型服务 | [AI](docs/ai.md) | 独立应急登录、统一登录、未授权拒绝和已配置渠道验证 |
-| W 上的论文站点 | [Overleaf](docs/overleaf.md) | 工程可保存和重新打开，Git 权限、协作及编译符合配置 |
+| W 上的论文站点 | [Overleaf 新站](docs/overleaf.md) · [独立站迁入](docs/overleaf.md#独立站首次迁入) | 工程可保存和重新打开，Git 权限、协作及编译符合配置 |
 | 任意设备的带外管理 | [BMC](docs/bmc.md)，在设备固件中保存配置 | 新会话按设备授权，未获授权时拒绝 |
 
 Web 服务共享[业务机准备和接入流程](docs/web.md)。同机多个应用共用宿主机软件，每个实例分别管理数据、凭据和容器。已有独立账号不会因用户名或邮箱相同而自动合并，迁移前请做[身份关联预览](https://github.com/adm-cube-infra/Docs/blob/main/superadmin-guide/identity-mapping.md)。

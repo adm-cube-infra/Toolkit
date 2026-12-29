@@ -1,5 +1,13 @@
 """Native Ayakaleaf Toolkit checkout and Cube-owned integration files."""
+import hashlib
+import json
+import os
 import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+import yaml
 
 REPO = "Ayakaleaf-toolkit"
 FOLDER = "ayakaleaf-toolkit"
@@ -65,8 +73,7 @@ def install(ctx, put, run):
     sandbox = ctx.config.get("sandboxed_compiles", False)
     if type(sandbox) is not bool:
         raise ValueError("sandboxed_compiles 必须为布尔值")
-    # Mongo is provided by our authenticated replica-set overlay. Do not let
-    # bin/up run the standalone unauthenticated rs.initiate() against it.
+    # The outer launcher owns replica-set initialization and image pinning.
     put(cfg / "overleaf.rc", f"""PROJECT_NAME=cube-{ctx.instance}
 SERVER_PRO=true
 OVERLEAF_LISTEN_IP=127.0.0.1
@@ -101,3 +108,113 @@ def logo(data, toolkit):
     if not image.startswith(b"\x89PNG\r\n\x1a\n") or image[12:16] != b"IHDR" or image[-8:-4] != b"IEND":
         raise ValueError("Logo 格式无效")
     return image
+
+
+def standalone(folder, config):
+    """Recognise only a cold copy of the supported native standalone layout."""
+    cfg, data = folder / "config", folder / "data"
+
+    def check(ok, reason):
+        if not ok:
+            raise ValueError("不能接管独立站副本：" + reason)
+
+    check(data.is_dir() and data.resolve() == data, str(data))
+    names = {p.name for p in data.iterdir()}
+    if (data / ".gitkeep").is_file() and not (data / ".gitkeep").is_symlink():
+        names.discard(".gitkeep")
+    check(names == set(DIRS) - {"mongo-config"}, "目录不完整或存在额外内容 " + str(data))
+    for path in (cfg, *(data / d for d in DIRS if d != "mongo-config")):
+        check(path.resolve() == path and path.is_dir(), str(path))
+    check({p.name for p in cfg.iterdir()} <=
+          {"variables.env", "version", "overleaf.rc", ".gitkeep", "logo.png"}, "请只复制站点配置和 Logo")
+    for p in cfg.iterdir():
+        check(p.is_file() and not p.is_symlink() and p.stat().st_nlink == 1, str(p))
+    check((cfg / "version").read_text().strip() == "6.3.4", "仅支持 6.3.4")
+    rc = {}
+    for line in (cfg / "overleaf.rc").read_text().splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            k, v = line.split("=", 1)
+            rc[k.strip()] = v.strip().strip("'\"")
+    for k, v in dict(MONGO_ENABLED="true", MONGO_VERSION="8.0", REDIS_ENABLED="true",
+                     REDIS_IMAGE="redis:7.4", REDIS_AOF_PERSISTENCE="true", GIT_BRIDGE_ENABLED="true",
+                     OVERLEAF_DATA_PATH="data/overleaf", MONGO_DATA_PATH="data/mongo",
+                     REDIS_DATA_PATH="data/redis", GIT_BRIDGE_DATA_PATH="data/git-bridge").items():
+        check(rc.get(k) == v, k)
+    check((rc.get("SIBLING_CONTAINERS_ENABLED") == "true") == config.get("sandboxed_compiles", False),
+          "请核对 config.yaml 的 sandboxed_compiles 与原站一致")
+    for p in (data / "mongo/WiredTiger", data / "mongo/WiredTiger.wt",
+              data / "redis/appendonlydir/appendonly.aof.manifest"):
+        check(p.resolve() == p and p.is_file() and p.stat().st_size, str(p))
+    check((data / "overleaf/data").is_dir() and not (data / "overleaf/data").is_symlink(), "缺少工程数据")
+    env = (cfg / "variables.env").read_text()
+    invite = [s.split("=", 1)[1].strip().strip("'\"") for s in env.splitlines()
+              if s.startswith("OVERLEAF_INVITE_TOKEN_SECRET=")]
+    check(len(invite) == 1 and invite[0], "缺少原邀请密钥或存在重复定义")
+    check(not any(s.startswith(("CUBE_", "OVERLEAF_MONGO_URL=", "MONGO_URL="))
+                  for s in env.splitlines()), "存在托管配置或外部数据库")
+    lock = data / "mongo/mongod.lock"
+    check(not lock.is_symlink() and lock.is_file() and not lock.stat().st_size, "MongoDB 未正常停机")
+    manifest = data / "redis/appendonlydir/appendonly.aof.manifest"
+    for line in manifest.read_text().splitlines():
+        parts = line.split()
+        check(len(parts) >= 2 and parts[0] == "file" and Path(parts[1]).name == parts[1]
+              and (manifest.parent / parts[1]).is_file(), "Redis AOF 不完整")
+    return [folder, data, *(data / d for d in DIRS if d != "mongo-config")]
+
+
+def offline(source):
+    ids = subprocess.check_output(["docker", "ps", "-q", "--no-trunc"], text=True).split()
+    if not ids:
+        return
+    for container in json.loads(subprocess.check_output(["docker", "inspect", *ids])):
+        for mount in container["Mounts"]:
+            if not mount.get("Source"):
+                continue
+            path = Path(mount["Source"]).resolve()
+            if path.is_relative_to(source) or source.is_relative_to(path):
+                raise ValueError("请先停止使用旧目录的容器 " + container["Name"])
+
+
+def fingerprint(folder):
+    result = {}
+    for part in ("config", "data"):
+        for directory, dirs, files in os.walk(folder / part, onerror=raise_walk_error):
+            for item in ["", *dirs, *files]:
+                path = Path(directory) / item
+                if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                    raise ValueError("迁移目录含链接或特殊文件 " + str(path))
+                st = path.stat()
+                digest = None
+                if path.is_file():
+                    with path.open("rb") as stream:
+                        digest = hashlib.file_digest(stream, "sha256").digest()
+                result[path.relative_to(folder)] = (st.st_mode, st.st_uid, st.st_gid, digest)
+    return result
+
+
+def raise_walk_error(error):
+    raise error
+
+
+def migrate(ctx, source):
+    if source.is_relative_to(ctx.root) or ctx.root.is_relative_to(source):
+        raise ValueError("新旧 Toolkit 目录不可重叠")
+    offline(source)
+    standalone(source, ctx.config)
+    print("正在核对旧站配置、数据库和工程文件，目标实例", ctx.instance, flush=True)
+    expected = fingerprint(source)
+    with tempfile.TemporaryDirectory(dir=ctx.runtime, prefix="migrate-") as temp:
+        staged = Path(temp) / "data"
+        target = staged / FOLDER
+        target.mkdir(parents=True, mode=0o700)
+        subprocess.run(["cp", "-a", "--reflink=auto", "--", source / "config", source / "data", target],
+                       check=True)
+        if fingerprint(target) != expected or fingerprint(source) != expected:
+            raise ValueError("旧站已变化或副本不完整，未接管")
+        offline(source)
+        logo(staged, ctx.root)
+        ctx.verify()
+        if ctx.config != yaml.safe_load(ctx.file.read_text()):
+            raise ValueError("迁移过程中 config.yaml 发生变化")
+        ctx.register(staged)
+    print("已核对并复制旧站。保持旧站离线，确认域名和 Nginx 后运行 bin/up。")

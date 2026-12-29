@@ -136,6 +136,8 @@ class Context:
     def verify(self):
         guard_path(self.data)
         if not self.state:
+            require(self.action == "migrate" or not (self.runtime / "migrate.pending").exists(),
+                    "旧站迁移未完成，请重新执行 bin/migrate，拒绝初始化空站")
             require(not self.data.exists(), "数据目录已存在，拒绝接管")
             return
         require(self.state["identity"] == self.identity, "配置身份与本地记录不一致")
@@ -149,10 +151,19 @@ class Context:
     def save(self):
         write(self.record, json.dumps(self.state, indent=2, ensure_ascii=False) + "\n")
 
-    def register(self):
+    def register(self, staged=None):
         if self.state:
             return
-        self.data.mkdir(mode=0o700)
+        if staged is None:
+            self.data.mkdir(mode=0o700)
+        else:
+            import leaf
+            require(not os.path.lexists(self.data), "目标 data 已存在")
+            dirs = leaf.standalone(staged / leaf.FOLDER, self.config)
+            self.state["standalone_dirs"] = {
+                str(self.data / d.relative_to(staged)): stamp(d) for d in dirs
+            }
+            staged.rename(self.data)
         self.state.update(
             identity=self.identity,
             directory=stamp(self.data),
@@ -392,6 +403,22 @@ def main():
         with open("/run/cube-toolkit.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return rekey.run(Context("rekey-hosts"), sys.argv[2:])
+    if sys.argv[1:2] == ["migrate"]:
+        import leaf
+        require(len(sys.argv) == 3, "用法 bin/migrate /旧站/overleaf-toolkit")
+        with open("/run/cube-toolkit.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            ctx = Context("migrate")
+            require(ctx.kind == "overleaf" and ctx.config.get("token") and not ctx.state,
+                    "只支持使用门户新发的 Overleaf 配置迁入空实例")
+            pending = ctx.runtime / "migrate.pending"
+            write(pending, ctx.instance)
+            ctx.module.check_config(ctx)
+            source = Path(sys.argv[2]).resolve(strict=True)
+            guard_path(source / "data")
+            leaf.migrate(ctx, source)
+            pending.unlink()
+            return
     if sys.argv[1:2] == ["restore"]:
         with open("/run/cube-toolkit.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

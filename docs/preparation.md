@@ -31,8 +31,8 @@ apt-get update
 apt-get install -y git gpgv ca-certificates python3 python3-yaml openssl openssh-server
 git clone https://github.com/adm-cube-infra/Toolkit.git "$dir"
 cd "$dir"
-bin/select-version v0.1.0-rc.8
+bin/select-version v0.1.0-rc.9
 bin/version
 ```
 
-确认签名与目标版本，所有实例选择相同版本。选版会切换到对应标签的文件，已经发布的 RC8 标签内保留当时的旧版手册。使用本指南时保持网页打开。管理端继续[首装](management.md)，其他实例从门户领取配置。仅管理端执行外层 `bin/init`。
+确认签名与目标版本，所有实例选择相同版本。选版会切换到对应标签的文件。请阅读所选版本随附的手册。管理端继续[首装](management.md)，其他实例从门户领取配置。仅管理端执行外层 `bin/init`。

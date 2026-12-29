@@ -17,11 +17,13 @@ AI 和 Ayakaleaf 使用 GHCR 时，仍需在本机构建小型账号关联服务
 
 按[环境准备](preparation.md)为这个实例单独检出 Toolkit。以下命令从该目录执行。
 
-默认从 `versions.lock` 读取源码版本。预置离线源码时，把已核验的 Portal 放在 `runtime/src/Portal`，Usage 实例另需 `runtime/src/Usage`，无 Git 元数据的源码还需管理员在确认版本后创建空文件 `runtime/offline`。离线源码不会自动准备镜像或依赖。业务机固定内网地址和首次登记的管理地址，地址迁移、改域名和手工部署旧库迁入需要单独核对，Toolkit 不接管已存在的部署。
+默认从 `versions.lock` 读取源码版本。预置离线源码时，把已核验的 Portal 放在 `runtime/src/Portal`，Usage 实例另需 `runtime/src/Usage`，无 Git 元数据的源码还需管理员在确认版本后创建空文件 `runtime/offline`。离线源码不会自动准备镜像或依赖。业务机固定内网地址和首次登记的管理地址，地址迁移、改域名和手工部署旧库迁入需要单独核对，独立 Overleaf 站点在首次准备或启动前使用 [bin/migrate](overleaf.md)。其他服务不自动接管已有目录。
 
 ## 接入和验收
 
 在门户以超级管理员登记应用，选择接入配置下载 YAML，按凭据通过受保护渠道复制到对应 Toolkit 根目录，文件名为 `config.yaml`。切勿覆盖已在使用的实例配置。同机第二个实例使用另一份克隆和另一份配置。若 SSH 端口不是 22，在顶层填写整数 `ssh_port`，证书位置通过 `tls.certificate`、`tls.private_key` 指定。核对下载来源和门户地址，避免把令牌交给错误的服务器。
+
+以下是新建空站的步骤。**已有独立 Overleaf 站点请在此处转到[迁移流程](overleaf.md#独立站首次迁入)**，先迁移再启动。
 
 ```sh
 chmod 600 config.yaml

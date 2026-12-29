@@ -8,7 +8,7 @@
 
 Overleaf 使用锁定的 [Ayakaleaf-toolkit](https://github.com/adm-cube-infra/Ayakaleaf-toolkit)，内层目录为 `data/ayakaleaf-toolkit/`。从原平铺布局升级时，先在**旧版本**执行 `bin/backup`、`bin/stop`，再切换外层版本。详见[内层配置、Logo 和 HTTP/3](overleaf.md#overleaf-的内层-toolkit)。
 
-本手册对应的发行版本为 `v0.1.0-rc.11`。升级前安排维护窗口，按恢复指南手动冷备。建议顺序如下。
+本手册对应的发行版本为 `v0.1.0-rc.12`。升级前安排维护窗口，按恢复指南手动冷备。建议顺序如下。
 
 1. 在每份 Toolkit 目录中选择同一候选版。管理端先执行 `bin/plan`、`bin/up`，检查认证和门户。
 2. 在 Usage 所在主机运行 `bin/plan` 和 `bin/up` 完成数据库迁移，检查历史报表和节点来源。旧采集器可以继续写入旧格式。请勿先启用新版采集器。
@@ -23,7 +23,7 @@ Overleaf 使用锁定的 [Ayakaleaf-toolkit](https://github.com/adm-cube-infra/A
 
 ```bash
 bin/version
-bin/select-version v0.1.0-rc.11
+bin/select-version v0.1.0-rc.12
 ```
 
 也可把参数换成 `latest` 选择最新版本（含候选版），或用 `stable` 仅选择正式版。没有匹配标签就停止。版本按主、次、补丁和候选序号的数值排序，同号正式版优先。建议先在管理机确定完整标签，再在其他实例选择相同标签。

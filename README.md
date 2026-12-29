@@ -6,7 +6,7 @@
 
 | 任务 | 手册 |
 |---|---|
-| 规划主机、网络、证书和发行版 | [环境准备](docs/preparation.md) · [源码锁](versions.lock) · [镜像锁](images.lock) |
+| 规划主机、网络、证书和发行版 | [环境准备](docs/preparation.md) · [源码锁](versions.lock) · [镜像锁](images.lock) · [数据库锁](database.lock) |
 | 建立身份服务 | [管理端](docs/management.md) · [BMC](docs/bmc.md) |
 | 接入现有或新服务器 | [Compute](docs/compute.md) · [Usage](docs/usage.md) |
 | 安装独立域名的站点 | [Web 公共步骤](docs/web.md) · [AI](docs/ai.md) · [Overleaf](docs/overleaf.md) |

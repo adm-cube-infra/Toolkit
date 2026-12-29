@@ -25,7 +25,7 @@ def parse(lines):
 RUNNER = """
 import json, sys, psycopg
 hosts, expected = json.load(sys.stdin)
-with psycopg.connect(dbname='cube_portal',host='/var/run/postgresql',port=sys.argv[1]) as db:
+with psycopg.connect(dbname='cube_portal',host=sys.argv[2],port=sys.argv[1]) as db:
     db.execute("SELECT pg_advisory_xact_lock(71932,11)")
     nodes = db.execute("SELECT id,app->>'instance',host(ip),public_keys->>'host' FROM enrolled WHERE phase IN ('active','maintenance','disabled') ORDER BY id FOR UPDATE").fetchall()
     sites = db.execute("SELECT instance::text,instance::text,host(host),host_key FROM toolkit_admission WHERE phase='linked' ORDER BY instance FOR UPDATE").fetchall()
@@ -56,7 +56,8 @@ def run(ctx, args):
 
     def query(expected):
         raw = subprocess.check_output(["runuser", "-u", "postgres", "--", "python3", "-I",
-                                       "-c", RUNNER, ctx.module.PORT],
+                                       "-c", RUNNER, ctx.module.PORT,
+                                       "/var/lib/cube-portal-socket" if ctx.state.get("pg_container") else "/run/postgresql"],
                                       input=json.dumps([hosts, expected]), cwd="/", text=True)
         return json.loads(raw)
 

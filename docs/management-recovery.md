@@ -28,11 +28,11 @@ ls -lh backups/
 | DNS 或 hosts、网络与防火墙、独立的反向代理、Tunnel 和 Access | 另存配置。实体 BMC 的设置也由设备自行保管 |
 | 同机业务实例、用户家目录、外部数据库及存储 | 各自单独备份。管理端恢复不会替换系统的 passwd 或还原整机 |
 
-管理端的 SSO 数据在 `data/lab/auth/`，Portal 数据库在 `data/portal-pg/db/`。`/root/lab` 链接到本实例的 `data/lab`。`/var/lib/cubeportalpg` 通过 systemd 绑定挂载 `data/portal-pg`，使 postgres 可访问数据库，无须放宽 `/root` 或 Toolkit 目录的权限。单独复制 `data/` 会遗漏安装记录、受管主机配置和服务材料。
+管理端的 SSO 数据在 `data/lab/auth/`，Portal 数据库在 `data/portal-pg/db/`。`/root/lab` 链接到本实例的 `data/lab`。两个数据库各自挂载到容器的 `/var/lib/postgresql`。管理端程序通过专用本机套接字访问 Portal 库。单独复制 `data/` 会遗漏安装记录、受管主机配置和服务材料。
 
 ## 在新管理机恢复
 
-1. 准备相同架构、同一主机名和管理 IP 的干净 Debian 13。先还原 DNS、时间、外部证书和凭据，保证本地应急账号存在。替换机可以使用新生成的 SSH 主机密钥对。在可信控制台执行 `sshd -t`，并用 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` 记录新指纹。确认 SSH 服务已加载对应密钥。确认新主机可以安装原 PostgreSQL 主版本、系统依赖及拉取锁定镜像。
+1. 准备相同架构、同一主机名和管理 IP 的干净 Debian 13。先还原 DNS、时间、外部证书和凭据，保证本地应急账号存在。替换机可以使用新生成的 SSH 主机密钥对。在可信控制台执行 `sshd -t`，并用 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` 记录新指纹。确认 SSH 服务已加载对应密钥。确认新主机可安装系统依赖并拉取锁定的 PostgreSQL 等镜像。旧版归档须先用对应旧版恢复，验证后再升级。
 2. 获取与备份完全相同的 Toolkit 代码和锁文件。新路径可以与原机不同，保持全新目录，不运行 `bin/init`，不预放 `data`、`config.yaml` 和旧运行记录。确保有归档解包及安装依赖所需的空间。若管理端与 Web 同机，先恢复管理端。
 3. 以 root 在新目录执行下列命令。将示例路径替换为保留完整原文件名的归档。`--check` 临时解包并核对实例、主机和端口等条件，缺基础依赖时启动脚本可能先安装依赖。如果主机公钥已变化，将恢复提示中的新指纹与控制台记录比对。确认无误并确保原管理机离线后，按提示输入完整管理 UUID。
 
@@ -49,14 +49,15 @@ bin/status
 5. 核对挂载和数据库，再核对门户登录、原账号权限、证书与各实例 UUID。
 
 ```bash
-findmnt /var/lib/cubeportalpg
-test /var/lib/cubeportalpg/db -ef "$PWD/data/portal-pg/db"
-runuser -u postgres -- psql -p 15432 -d cube_portal -Atc 'show data_directory'
+docker inspect "$(docker compose -p cube-portal-pg ps -aq portal-pg)" --format '{{range .Mounts}}{{println .Source .Destination}}{{end}}'
+runuser -u postgres -- psql -h /var/lib/cube-portal-socket -p 15432 -d cube_portal -Atc 'show data_directory'
 sshd -t
 visudo -c
 ```
 
-数据库应报告 `/var/lib/cubeportalpg/db`。
+数据库应报告容器内路径 `/var/lib/postgresql/18/docker`。宿主机对应挂载源应为当前 Toolkit 的 `data/portal-pg/db`。
+
+重启后先等两个数据库、SSO 和 LDAP 就绪。启动初期角色同步可能收到临时 502，服务会自动重试。在门户核对最新策略版本和目标节点回执。若系统服务持续失败，检查 `systemctl --failed`、`journalctl -b -u cube-roles.service` 和 `bin/status`。替换管理机后，原计算节点的 SSH 信任仍指向旧主机密钥，按下一步核对和更新。
 
 6. 管理端启动后，按[恢复总指南](backup-restore.md)通过 `bin/rekey-hosts` 核对并更新已更换主机密钥的业务及计算实例。管理机同机部署的 Web 实例也在此范围内。若管理机只部署管理端，该机本身无需写入清单。一同恢复的计算节点在首次启动时重新取得管理机公钥。对于没有重建的计算节点，请从可信控制台核对管理机新公钥，在每个节点的 `/etc/cube-push/hosts` 中保留原地址，仅替换该地址对应的公钥，执行 `systemctl restart cube-agent`，再在门户核对节点已上线。人工 SSH 客户端应先通过可信渠道核对新指纹，再更新对应的 known_hosts 条目。
 7. 按同一维护窗口[先恢复 Web，再恢复计算节点](web-compute-recovery.md)，检查推送回执、SSH 和台账采集。启用 BMC 的站点还应检查设备授权和 RADIUS 登录。没有已登记设备时监听器可以停用。最后恢复对外流量。

@@ -22,6 +22,7 @@ class WebTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
         self.ctx = SimpleNamespace(
+            root=ROOT,
             data=self.tmp,
             instance=str(uuid4()),
             action="up",
@@ -100,6 +101,51 @@ class WebTests(unittest.TestCase):
             web.claim(self.ctx)
             self.assertEqual(api.call_args.kwargs["previous"], self.info["receipt"])
             self.assertNotIn("replacement", (self.tmp / "app/registration.json").read_text())
+
+    def test_ai_mysql_is_private_and_locked(self):
+        c = self.ctx
+        web.render_app(c, self.info, self.d)
+        app = web.project(c)
+        cfg = yaml.safe_load((app / "config.yaml").read_text())
+        compose = yaml.safe_load((app / "compose.yaml").read_text())
+        services = compose["services"]
+        db = services["db"]
+        self.assertNotIn("ports", db)
+        self.assertEqual(db["image"], web.db_images.image(c, "mysql"))
+        self.assertIn(f"{c.data}/mysql:/var/lib/mysql", db["volumes"])
+        self.assertNotIn("SQLITE_PATH", cfg["environment"])
+        self.assertEqual(cfg["secret_files"]["SQL_DSN"], "/run/secrets/mysql-dsn")
+        self.assertNotIn("/sqlite", str(services))
+        secret = (app / "mysql-user").read_text()
+        self.assertNotIn(secret, str(compose))
+        self.assertNotIn(secret, str(cfg))
+        self.assertNotEqual((app / "mysql-root").read_text(), secret)
+        self.assertIn(secret, (app / "mysql-dsn").read_text())
+        self.assertIn(secret, (app / "mysql-binding").read_text())
+        for service in ("ai", "bindings"):
+            self.assertEqual(services[service]["depends_on"]["db"]["condition"], "service_healthy")
+        self.assertEqual(services["bindings"]["environment"]["CUBE_AI_SQL_URL_FILE"], "/run/mysql-binding")
+
+    def test_ai_old_sqlite_requires_stopped_and_empty_destination(self):
+        c = self.installed()
+        db = c.data / "sqlite"
+        db.mkdir()
+        c.state["web"]["dirs"][str(db)] = web.stamp(db)
+        with patch.object(web, "verify"):
+            with self.assertRaisesRegex(ValueError, "bin/stop"):
+                web.update(c, {})
+            c.state["status"] = "stopped"
+            with self.assertRaisesRegex(ValueError, "SQLite 数据文件"):
+                web.update(c, {})
+            (c.data / "mysql").mkdir()
+            with self.assertRaisesRegex(ValueError, "目标目录"):
+                web.update(c, {})
+
+    def test_ai_sqlite_import_cannot_autostart_after_interruption(self):
+        c = self.installed()
+        c.state["web"]["import_sqlite"] = True
+        with self.assertRaisesRegex(ValueError, "SQLite 迁移中断"):
+            web.up(c, existing=(self.info, self.d))
 
     def test_foreign_receiver_fails(self):
         self.d["receiver"]["instance"] = str(uuid4())
@@ -515,7 +561,7 @@ class WebTests(unittest.TestCase):
             EDGE=3200,
         )
         site = web.site_config(self.ctx, webvars)
-        self.assertIn("https://127.0.0.1:3200/snapshot", site)
+        self.assertIn(f"http://unix:/run/cube-edge-{self.d['client_id']}/snapshot.sock:/snapshot", site)
         self.assertIn("allow 192.0.2.1;", site)
         self.assertIn("http://127.0.0.1:3100", site)
         self.assertNotIn("@", site)
@@ -531,6 +577,7 @@ class WebTests(unittest.TestCase):
         self.assertIn("http2 on;", site)
         self.assertNotIn("quic", site)
         self.assertNotIn("Alt-Svc", site)
+        self.assertIn("location ~* ^/cube/refresh", site)
         self.assertIn("location = /logo", site)
         self.assertIn(self.ctx.instance + "-logo.png;", site)
         for size in ("100m", "256m", "16m", "64k"):
@@ -540,6 +587,17 @@ class WebTests(unittest.TestCase):
         self.ctx.config["http3"] = True
         site = web.site_config(self.ctx, values)
         self.assertIn("listen 443 quic;", site)
+        # HTTP/3 supplies :authority without a literal Host header.
+        self.assertNotIn("proxy_set_header Host $http_host;", site)
+        self.assertIn("proxy_set_header Host $host;", site)
+        for dual in (False, True):
+            with patch.object(web, "ipv6_available", return_value=dual):
+                rendered = web.site_config(self.ctx, values)
+            self.assertEqual("listen [::]:443 quic;" in rendered, dual)
+            self.assertEqual("listen [::]:443 ssl;" in rendered, dual)
+            self.assertIn("if ($server_addr != 192.0.2.10)", rendered)
+            self.assertNotIn("127.0.0.1:2345", rendered)
+            self.assertIn("/snapshot.sock:/snapshot", rendered)
         self.assertIn("http3 on;", site)
         self.assertIn('Alt-Svc \'h3=":443"', site)
         self.assertNotIn("@", site)

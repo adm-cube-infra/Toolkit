@@ -1,6 +1,7 @@
 """Run the Portal-rendered Compute installer locally. Never store a join token in argv."""
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -103,9 +104,23 @@ def split_installer(script):
     return script.rstrip("\n"), None
 
 
+class ManagementHTTPS(urllib.request.HTTPSHandler):
+    """Keep Host, SNI and CA validation while dialing the LAN-only IPv4 listener."""
+
+    def https_open(self, req):
+        return self.do_open(http.client.HTTPSConnection, req, context=self._context,
+                            source_address=("0.0.0.0", 0))
+
+
+def management_open(req, *, timeout, context=None):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                         ManagementHTTPS(context=context))
+    return opener.open(req, timeout=timeout)
+
+
 def download(ctx, existing=None):
     url = ctx.config["portal"].rstrip("/") + "/join/install.py"
-    with urllib.request.urlopen(url, timeout=30) as resp:
+    with management_open(url, timeout=30) as resp:
         require(resp.geturl() == url, "安装器下载地址发生变化")
         raw = resp.read()
     sha = hashlib.sha256(raw).hexdigest()
@@ -180,7 +195,7 @@ def api(ctx, op):
     trust = ssl.create_default_context()
     if ctx.state.get("recovery_pending"):
         trust.load_verify_locations(cafile=str(CA))
-    with urllib.request.urlopen(req, timeout=30, context=trust) as resp:
+    with management_open(req, timeout=30, context=trust) as resp:
         r = json.load(resp)
     require(r["instance"] == ctx.instance and r["id"] == data["id"], "管理端身份不符")
     return r

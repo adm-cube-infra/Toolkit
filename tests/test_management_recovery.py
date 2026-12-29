@@ -118,6 +118,12 @@ class ManagementRecoveryTests(unittest.TestCase):
                   "lab/guard/mail-key", "lab/guard/slo-console", "lab/guard/edge/sender",
                   "lab/auth/database/global/pg_control", "portal-pg/db/global/pg_control"):
             items[f] = "content"
+        if self.state.get("pg_container"):
+            items = {k.replace("portal-pg/db/", "portal-pg/db/18/docker/").replace(
+                     "lab/auth/database/", "lab/auth/database/18/docker/"): v for k,v in items.items()}
+            items["portal-pg/db/18/docker/PG_VERSION"] = "18"
+            items["lab/auth/database/18/docker/PG_VERSION"] = "18"
+            items["lab/cube-portal-pg/compose.yaml"] = "services: {}"
         for name, value in items.items():
             path = self.data / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -136,6 +142,14 @@ class ManagementRecoveryTests(unittest.TestCase):
         self.enterContext(patch.object(m, "empty_host"))
         self.enterContext(patch.object(recovery.host_identity, "verified", return_value="ssh-ed25519 NEW"))
         self.enterContext(patch.object(recovery.host_identity, "confirm", return_value="ssh-ed25519 NEW"))
+
+    def test_wrong_sso_major_rejected_before_restore(self):
+        self.state.update(pg_container=True, pg_version="18")
+        self.make_stage()
+        (self.lab / "auth/database/18/docker/PG_VERSION").write_text("16")
+        with self.assertRaisesRegex(RuntimeError, "SSO 数据库主版本"):
+            m.restore_check(self.ctx, Path("/root/old"), self.stage)
+        self.assertFalse(self.ctx.data.exists())
 
     def test_check_staged_read_only(self):
         self.make_stage()
@@ -156,21 +170,14 @@ class ManagementRecoveryTests(unittest.TestCase):
             m.verify(self.ctx)
 
     def test_rebuild_relocated_root_keeps_services_stopped(self):
+        self.state.update(pg_container=True, pg_version="18")
         self.make_stage()
         cfg = self.ctx.config
         cfg.update(site=dict(management_ip="192.0.2.10", internal_domain="example.com", host_suffix="",
                              external_domain="example.org"), portal=dict(enrollment_network="192.0.2.0/24"))
-        pg = m.PG_CONF / "17/cube"
-        stage_pg = recovery.staged(self.stage, pg)
-        stage_pg.unlink()
-        stage_pg.mkdir()
-        (stage_pg / "start.conf").write_text("auto")
-        binary = self.system / "17/bin/postgres"
-        binary.parent.mkdir(parents=True)
-        binary.touch()
-        self.enterContext(patch.object(recovery, "PG_BIN", self.system))
         self.enterContext(patch.object(m, "prepare"))
-        self.enterContext(patch.object(m, "mount_pg"))
+        self.enterContext(patch.object(recovery.pg, "users"))
+        self.enterContext(patch.object(recovery.pg, "config"))
         self.enterContext(patch.object(m, "ldap_net", return_value="172.23.0.0/16"))
         self.enterContext(patch.object(recovery, "metadata", return_value=self.ctx.restore_metadata))
         compose = self.enterContext(patch.object(m, "compose"))
@@ -193,11 +200,11 @@ class ManagementRecoveryTests(unittest.TestCase):
         self.assertEqual(self.state["status"], "stopped")
         self.assertTrue(self.state["recovery_pending"])
         self.assertEqual(self.state["host_key"], "ssh-ed25519 NEW")
-        self.assertEqual((pg / "start.conf").read_text(), "manual\n")
+        self.assertFalse(m.PG_CONF.exists())
         self.assertEqual(m.LAB.resolve(), self.ctx.data / "lab")
         self.assertFalse((m.LAB / "ssh-before").exists())
         self.assertIn("172.23.0.0/16", (m.NGINX / "internal.conf").read_text())
-        self.assertEqual(compose.call_count, 2)
+        self.assertEqual(compose.call_count, 3)
         self.assertTrue(all(c.args[-1] == "create" for c in compose.call_args_list))
         stopped.assert_called_once_with(self.ctx)
 

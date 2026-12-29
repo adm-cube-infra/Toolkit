@@ -32,7 +32,7 @@ class ArchiveTest(unittest.TestCase):
         self.file, = (self.case.root / "backups").glob("*.tar")
         self.new = self.case.root / "fresh"
         self.new.mkdir()
-        for f in ("images.lock", "versions.lock", "version"):
+        for f in ("images.lock", "versions.lock", "database.lock", "version"):
             (self.new / f).write_bytes((self.case.root / f).read_bytes())
         def rebuild(ctx, old, tree):
             self.assertEqual(ctx.restore_metadata, {"node":"lab"})

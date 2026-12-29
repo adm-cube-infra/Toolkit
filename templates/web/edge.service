@@ -7,8 +7,10 @@ User=ce-@USER@
 StateDirectory=cube-edge-@SITE@
 StateDirectoryMode=0755
 LoadCredential=config:/etc/cube-edge/@SITE@/config
-LoadCredential=cert:@CERT@
-LoadCredential=key:@KEY@
+RuntimeDirectory=cube-edge-@SITE@
+RuntimeDirectoryMode=0711
+SupplementaryGroups=www-data
+Environment=CUBE_NGINX_GROUP=www-data
 BindReadOnlyPaths=/etc/cube-edge/@SITE@/trust.pem:/run/cube-web-@SITE@.pem
 Environment=CUBE_WEB_TRUST=/run/cube-web-@SITE@.pem
 NoNewPrivileges=yes

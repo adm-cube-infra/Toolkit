@@ -39,7 +39,7 @@ def identity(root):
     version = (root / "version").read_text().strip()
     order(version)
     lock = hashlib.sha256()
-    for name in ("versions.lock", "images.lock"):
+    for name in ("versions.lock", "images.lock", "database.lock"):
         lock.update((root / name).read_bytes() + b"\0")
     return {"version": version, "lock": lock.hexdigest()}
 
@@ -97,7 +97,7 @@ def select(wanted):
     commit = git("rev-parse", oid + "^{commit}").decode().strip()
     if git("show", commit + ":version").decode().strip() != tag:
         raise ValueError("标签与版本文件不一致")
-    for name in ("versions.lock", "images.lock"):
+    for name in ("versions.lock", "images.lock", "database.lock"):
         if not git("show", commit + ":" + name).strip():
             raise ValueError("目标缺少版本锁")
     state = ROOT / "runtime/state.json"

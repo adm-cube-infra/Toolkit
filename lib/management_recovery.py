@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import host_identity
 import management as m
+import management_pg as pg
 from management import require, run, write
 
 # Never archive unrelated /etc contents or restore a whole host's passwd/PAM files.
@@ -22,7 +23,6 @@ PROGRAMS = (
 )
 SERVICE_USERS = ("postgres", "cube-policy", "cube-check")
 ROLE_STATE = Path("/var/lib/private/cube-roles")
-PG_BIN = Path("/usr/lib/postgresql")
 
 
 def accounts():
@@ -51,7 +51,8 @@ def metadata(ctx):
 def paths(ctx):
     version = ctx.state["pg_version"]
     require(re.fullmatch("[0-9]+", version), "数据库版本无效")
-    yield m.PG_CONF / version / "cube"
+    if not ctx.state.get("pg_container"):
+        yield m.PG_CONF / version / "cube"
     yield m.CA
     for name in ("cube-addresses.yaml", "cube-policy", "cube-links"):
         yield Path("/etc") / name
@@ -124,28 +125,33 @@ def check_restore(ctx, old_root, system, data):
         require(len(pair) == 2 and all(type(n) is int and n > 0 for n in pair),
                 "管理服务账号标识无效")
     version = state["pg_version"]
-    for path in m.pg_files(ctx, version):
+    suffix = "/" + pg.SUFFIX if state.get("pg_container") else ""
+    for path in (() if suffix else m.pg_files(ctx, version)):
         require(not path.exists() and path.resolve() == path, "数据库挂载单元冲突")
-    for loc in ("lab/.instance", "lab/auth/.env", "lab/auth/database/PG_VERSION",
+    for loc in ("lab/.instance", "lab/auth/.env", f"lab/auth/database{suffix}/PG_VERSION",
                 "lab/guard/installation.key", "lab/cube-portal/instance.json", "lab/ca.crt",
                 "lab/auth/cube-instance.json", "lab/ldap/compose.yaml", "lab/auth/compose.yaml",
                 "lab/ldap/ldap.env", "lab/reader", "lab/tls.crt", "lab/tls.key", "lab/ca.key",
                 "lab/guard/config", "lab/guard/posix", "lab/guard/portal", "lab/guard/edge/sender",
                 "lab/guard/mail-key", "lab/guard/slo-console",
-                "portal-pg/db/PG_VERSION", "portal-pg/db/global/pg_control",
-                "lab/auth/database/global/pg_control"):
+                f"portal-pg/db{suffix}/PG_VERSION", f"portal-pg/db{suffix}/global/pg_control",
+                f"lab/auth/database{suffix}/global/pg_control"):
         p = data / loc
         require(p.resolve() == p and p.is_file() and p.stat().st_size, "缺少 " + loc)
+    if suffix:
+        require(version == pg.MAJOR and
+                (data / f"lab/auth/database{suffix}/PG_VERSION").read_text().strip() == pg.MAJOR,
+                "SSO 数据库主版本不符")
     check_keys(ctx, data)
     sso = json.loads((data / "lab/auth/cube-instance.json").read_text())
     portal = json.loads((data / "lab/cube-portal/instance.json").read_text())
     require((data / "lab/.instance").read_text().strip() == ctx.instance and
-            (data / "portal-pg/db/PG_VERSION").read_text().strip() == version and
+            (data / f"portal-pg/db{suffix}/PG_VERSION").read_text().strip() == version and
             (data / "lab/guard/installation.key").stat().st_size == 32 and
             len(bytes.fromhex(sso["key"])) == 32 and
             dict(portal, sso=sso["instance"]) == state["core_ids"],
             "管理端数据库、安装密钥或实例不符")
-    for loc in ("portal-pg/db", "lab/auth/database"):
+    for loc in ("portal-pg/db" + suffix, "lab/auth/database" + suffix):
         require(not (data / loc / "postmaster.pid").exists(), "归档并非完整的冷备份")
     m.check_environment(ctx)
     m.empty_host(ctx, restoring=True)
@@ -210,10 +216,8 @@ def recover(ctx, old_root, system):
     m.prepare(ctx, restoring=True)
     state = ctx.state
     version = state["pg_version"]
-    require((PG_BIN / version / "bin/postgres").is_file(),
-            "请先安装备份对应的 PostgreSQL 主版本")
-    for user in SERVICE_USERS[1:]:
-        run("useradd", "-r", "-M", "-s", "/usr/sbin/nologin", user)
+    require(state.get("pg_container") and version == pg.MAJOR, "请用原版本恢复归档后再升级")
+    pg.users()
     run("usermod", "-aG", "cube-policy", "www-data")
     old_accounts = ctx.restore_metadata["accounts"]
     new_accounts = metadata(ctx)["accounts"]
@@ -225,7 +229,8 @@ def recover(ctx, old_root, system):
         rollback = m.LAB / name
         if rollback.exists():
             rollback.rename(rollback.with_name(rollback.name + ".previous-" + str(uuid4())))
-    m.mount_pg(ctx, version)
+    pg.config(ctx)
+    state["compose_hashes"][str(m.LAB/pg.PROJECT/"compose.yaml")] = m.digest(pg.folder(ctx)/"compose.yaml")
     for dst in paths(ctx):
         src = staged(system, dst)
         if not src.exists():
@@ -237,7 +242,6 @@ def recover(ctx, old_root, system):
         remap(dst, old_accounts, new_accounts)
     run("update-ca-certificates")
     use_watch_accounts(ctx.restore_metadata, system)
-    write(m.PG_CONF / version / "cube/start.conf", "manual\n", 0o644)
     run("systemctl", "daemon-reload")
     # Create stopped containers. Docker chooses a new internal LDAP network on a
     # blank host; do not serve the old address-based allowlist even briefly.

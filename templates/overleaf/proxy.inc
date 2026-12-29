@@ -13,3 +13,11 @@ http2 on;
         client_max_body_size 256m;
         @TIMEOUTS@
     }
+    if ($cube_extra_path ~* "^/cube/refresh(/|$)") { return 404; }
+    location ~* ^/cube/refresh(?:/|$) {
+        allow @MGMT@;
+        deny all;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_pass http://127.0.0.1:@PORT@;
+    }

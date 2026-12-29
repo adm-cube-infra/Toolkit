@@ -21,6 +21,7 @@ class CommandTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
+        (self.root / "database.lock").write_bytes((main.ROOT / "database.lock").read_bytes())
         (self.root / "images.lock").write_bytes(
             (main.ROOT / "images.lock").read_bytes()
         )

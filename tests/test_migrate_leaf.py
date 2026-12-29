@@ -19,7 +19,7 @@ class OfflineMigration(unittest.TestCase):
         self.src = Path(tmp).resolve() / "old"
         self.dst = self.src.with_name("new")
         self.dst.mkdir()
-        for name in ("images.lock", "versions.lock", "version"):
+        for name in ("images.lock", "versions.lock", "database.lock", "version"):
             (self.dst / name).write_bytes((main.ROOT / name).read_bytes())
         config = dict(version=1, kind="overleaf", instance=str(uuid.uuid4()),
                       portal="https://portal.example.org", token="fixture")

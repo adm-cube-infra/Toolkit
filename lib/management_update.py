@@ -12,10 +12,13 @@ import yaml
 from container_logs import logging_config
 
 import management as m
+import management_pg as pg
+import db_images
 from management import LAB, NGINX, RADIUS, SYSTEMD, require, run, write
 
 LOCAL = Path("/usr/local")
 LIB = LOCAL / "lib"
+SSSD = Path("/etc/sssd/sssd.conf")
 JOIN = LOCAL / "share/cube-join"
 
 
@@ -49,7 +52,7 @@ def migrate(ctx):
     """Append-only, backwards-compatible changes under one PostgreSQL transaction."""
     runner = Path(__file__).with_name("migrate.py").read_text()
     try:
-        run("runuser", "-u", "postgres", "--", "python3", "-I", "-c", runner, m.PORT,
+        run("runuser", "-u", "postgres", "--", "python3", "-I", "-c", runner, m.PORT, str(pg.SOCKET),
             data=json.dumps(list(patches(ctx.root))), cwd="/")
     except RuntimeError as exc:
         raise RuntimeError("Portal 数据库迁移事务失败，请核对版本、迁移历史和数据库日志") from exc
@@ -61,6 +64,7 @@ def prepare(ctx, previous):
         base = NGINX if group == "sites" else SYSTEMD
         for name, expected in ctx.state[group].items():
             require(m.digest(base / name) == expected, "受管文件已被修改 " + name)
+    pg.prepare(ctx)
     list(patches(ctx.root))
     ctx.stage = tempfile.TemporaryDirectory(dir=ctx.runtime)
     root = Path(ctx.stage.name)
@@ -69,7 +73,9 @@ def prepare(ctx, previous):
     ctx.auth_changes = False
     for project, folder in m.projects(ctx):
         old = yaml.safe_load((folder / "compose.yaml").read_text())["services"]
-        if project == "cube-bmc-radius":
+        if project == pg.PROJECT:
+            new = {"portal-pg": {"image": db_images.image(ctx, "postgres")}}
+        elif project == "cube-bmc-radius":
             new = {"radius": yaml.safe_load((root / "bmc.yaml").read_text())}
         else:
             new = yaml.safe_load((root / "cube-sso" / (project + ".yml")).read_text())["services"]
@@ -80,8 +86,8 @@ def prepare(ctx, previous):
             if ref == current:
                 continue
             require(re.fullmatch(r"[\w./:-]+@sha256:[0-9a-f]{64}", ref), "管理镜像须锁定摘要")
-            if role == "postgresql":
-                require(current.split(":")[1].split("-")[0] == ref.split(":")[1].split("-")[0],
+            if role in ("postgresql", "portal-pg") and ctx.state.get("pg_container"):
+                require(current.split(":")[1].split(".")[0] == pg.MAJOR == ref.split(":")[1].split(".")[0],
                         "PostgreSQL 跨大版本需单独迁移")
             if role == "server":
                 ctx.auth_changes = True
@@ -100,6 +106,7 @@ def linked_files(root):
         for path in portal.glob(src):
             yield path, dest / path.name
     for src, dest in {
+        "management/ssh/connections.py": LIB/"cube-node/connections.py",
         "bindings/node.py": LOCAL/"sbin/cube-links-node", "push/relay.py": LIB/"cube-relay.py",
         "enforce/posix.py": LIB/"cube-roles.py", "enforce/status.py": LIB/"cube-check.py",
         "push/hub.py": LIB/"cube-hub.py", "edge/replica.py": LIB/"cube-edge.py",
@@ -157,7 +164,25 @@ class Undo:
                     path.symlink_to(old)
 
 
-def install(ctx, root, undo):
+def ldap_ipv4(undo):
+    """Update only the managed domain, preserving the host's bind credentials."""
+    require(SSSD.is_file() and not SSSD.is_symlink(), "SSSD 配置缺失或为链接")
+    text = SSSD.read_text()
+    sections = re.split(r"(?m)(?=^\[)", text)
+    cube = [i for i, section in enumerate(sections) if section.startswith("[domain/cube]\n")]
+    require(len(cube) == 1, "SSSD 管理域缺失或重复")
+    idx = cube[0]
+    orders = re.findall(r"(?im)^\s*lookup_family_order\s*=\s*(\S+)", sections[idx])
+    if orders:
+        require(orders == ["ipv4_only"], "请先核对 Cube 管理域的 LDAP 地址族配置")
+        return
+    sections[idx] = sections[idx].replace("[domain/cube]\n", "[domain/cube]\nlookup_family_order = ipv4_only\n", 1)
+    undo.keep(SSSD)
+    write(SSSD, "".join(sections), SSSD.stat().st_mode & 0o777)
+
+
+def install(ctx, root, undo, *, converting=False):
+    ldap_ipv4(undo)
     for prefix in ("cube-portal", "cube-sso", "cube-compute"):
         for src in (root / prefix).rglob("*"):
             if src.is_file() and "__pycache__" not in src.parts:
@@ -184,6 +209,10 @@ def install(ctx, root, undo):
     write(NGINX/"internal.conf", internal, 0o644)
     write(LAB/"guard/internal.conf", internal)
     undo.copy(m.TEMPLATES/"internal.template", LAB/"internal.template", 0o600)
+    if not converting:
+        undo.keep(pg.folder(ctx)/"compose.yaml")
+        undo.keep(pg.folder(ctx)/"passwd")
+        pg.config(ctx)
     for name in ("auth", "ldap"):
         undo.keep(LAB/name/"compose.yaml")
         m.configure_compose(ctx, name)
@@ -211,8 +240,8 @@ def stamp(ctx):
         state["sites"][name] = m.digest(NGINX/name)
     for name in state["managed_units"]:
         state["managed_units"][name] = m.digest(SYSTEMD/name)
-    for path in state["compose_hashes"]:
-        state["compose_hashes"][path] = m.digest(Path(path))
+    state["compose_hashes"] = {str(folder/"compose.yaml"): m.digest(folder/"compose.yaml")
+                               for _, folder in m.projects(ctx)}
 
 
 def apply(ctx, previous):
@@ -221,24 +250,35 @@ def apply(ctx, previous):
     root = Path(ctx.stage.name)
     undo = Undo(root)
     started = False
+    conversion = None if ctx.state.get("pg_container") else pg.Upgrade(ctx)
     try:
-        install(ctx, root, undo)
+        if conversion:
+            conversion.dump(undo)
+        install(ctx, root, undo, converting=bool(conversion))
         run("systemctl", "daemon-reload")
-        run("systemctl", "start", m.pg_unit(ctx))
+        pg.start(ctx)
+        if conversion:
+            conversion.restore()
         migrate(ctx)
         stamp(ctx)
         m.reload_nginx()
         started = True
         m.start(ctx)
+        if SSSD in undo.saved:
+            run('systemctl', 'restart', 'sssd')
         m.join_package(ctx)
         m.verify(ctx)
     except BaseException as error:
         try:
             if started:
                 m.stop(ctx)
-            if started and ctx.auth_changes:
+            if conversion:
+                conversion.rollback()
+            elif started and ctx.auth_changes:
                 raise RuntimeError("认证数据库可能已迁移，需要整套恢复")
             undo.restore()
+            if SSSD in undo.saved:
+                run('systemctl', 'restart', 'sssd')
             ctx.config = ctx.previous_config
             ctx.state.clear()
             ctx.state.update(old)
@@ -246,7 +286,13 @@ def apply(ctx, previous):
             m.reload_nginx()
             if old["status"] == "running":
                 m.start(ctx)
+            elif old.get("pg_container"):
+                m.compose(pg.PROJECT, pg.folder(ctx), "stop", "-t", "90")
             else:
+                # The stopped legacy installation still needs its 16 container
+                # and mount restored, without starting the application.
+                if conversion and conversion.moved:
+                    m.compose("auth", LAB/"auth", "create")
                 run("systemctl", "stop", m.pg_unit(ctx))
             m.verify(ctx)
             ctx.save()

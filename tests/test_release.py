@@ -82,7 +82,7 @@ class PlanTest(unittest.TestCase):
         self.case.execute("up")
         cert.write_text("two")
         self.case.execute("up")
-        self.assertEqual(self.events.count("updated"), 2)
+        self.assertEqual(self.events.count("updated"), 1)
 
 
 class ManagementReleaseTest(unittest.TestCase):
@@ -114,6 +114,29 @@ class ManagementReleaseTest(unittest.TestCase):
         self.assertTrue(management.local_config_only(ctx, prior))
         ctx.target["versions"] = {"SSO":"bb"}
         self.assertFalse(management.local_config_only(ctx, prior))
+
+    def test_ldap_family_upgrade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            config = base / "sssd.conf"
+            original = ("[domain/other]\nlookup_family_order = ipv6_only\n"
+                        "[domain/cube]\nldap_default_authtok = preserve\n[nss]\n")
+            config.write_text(original)
+            config.chmod(0o640)
+            undo = management.Undo(base)
+            with patch.object(management, "SSSD", config):
+                management.ldap_ipv4(undo)
+                management.ldap_ipv4(undo)
+                self.assertEqual(config.read_text(), original.replace(
+                    "[domain/cube]\n", "[domain/cube]\nlookup_family_order = ipv4_only\n"))
+                self.assertEqual(config.stat().st_mode & 0o777, 0o640)
+                undo.restore()
+                self.assertEqual(config.read_text(), original)
+                custom = original.replace("[domain/cube]", "[domain/cube]\nlookup_family_order = ipv6_first")
+                config.write_text(custom)
+                with self.assertRaises(RuntimeError):
+                    management.ldap_ipv4(undo)
+                self.assertEqual(config.read_text(), custom)
 
     def test_undo(self):
         with tempfile.TemporaryDirectory() as tmp:

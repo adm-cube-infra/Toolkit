@@ -25,12 +25,11 @@ import yaml
 
 from container_logs import logging_config
 
+import db_images
 import host_identity
 import leaf
 
 SERVICE = {"ai": "ai", "overleaf": "sharelatex", "usage": "web"}
-MONGO = "mongo:8.0@sha256:409c6c0c62512e19f2b24460e17d5114ed147d555ef4b782d72c902cb816c81c"
-REDIS = "redis:7.4@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669"
 TEMPLATES = Path(__file__).resolve().parents[1] / "templates/web"
 EDGE = Path("/etc/cube-edge")
 NGINX = Path("/etc/nginx/conf.d")
@@ -185,7 +184,7 @@ def api(ctx, operation, **values):
     if (base / "trust.pem").is_file() and operation != "claim":
         trust = ssl.create_default_context(cafile=str(base / "trust.pem"))
     with contextlib.closing(
-        http.client.HTTPSConnection(uri.hostname, uri.port, context=trust, timeout=90)
+        http.client.HTTPSConnection(uri.hostname, uri.port, context=trust, timeout=90, source_address=("0.0.0.0", 0))
     ) as conn:
         body = dict(op=operation, instance=ctx.instance, **values)
         conn.request("POST", "/cube-toolkit/", json.dumps(body), {"Content-Type": "application/json"})
@@ -367,6 +366,10 @@ def prepare(ctx):
             os.umask(old)
     run("systemctl", "enable", "--now", "docker", "nginx", "ssh")
     run("docker", "compose", "version")
+    if ctx.kind in ("usage", "ai"):
+        mysql = db_images.image(ctx, "mysql")
+        if subprocess.run(["docker", "image", "inspect", mysql], capture_output=True).returncode:
+            run("docker", "pull", mysql)
     edge = ctx.source("Portal") / "edge"
     refs = {}
     build = ctx.config.get("build", False)
@@ -432,6 +435,7 @@ def render_app(ctx, info, d):
     volumes = [f"{base}/trust.pem:/cube.crt:ro"]
     if ctx.kind == "ai":
         secret_files = {
+            "SQL_DSN": "mysql-dsn",
             "CUBE_INSTANCE_KEY": "instance_key",
             "SESSION_SECRET": "session",
             "CRYPTO_SECRET": "crypto",
@@ -447,7 +451,8 @@ def render_app(ctx, info, d):
                 DEFAULT_LANGUAGE="zh-CN",
                 TZ="Asia/Shanghai",
                 CUBE_V1_ONLY_RATE_LIMIT=True,
-                SQLITE_PATH="/data/one-api.db",
+                SQL_MAX_IDLE_CONNS=8,
+                SQL_MAX_OPEN_CONNS=64,
                 SSL_CERT_FILE="/cube.crt",
                 CUBE_STATUS_SOCKET="/cube/status.sock",
                 CUBE_SLO_SOCKET="/cube/slo.sock",
@@ -465,16 +470,35 @@ def render_app(ctx, info, d):
             ),
             secret_files={k: "/run/secrets/" + v for k, v in secret_files.items()},
         )
+        secret(app / "mysql-root", 0o444)
+        password = secret(app / "mysql-user", 0o444)
+        put(app / "mysql-dsn", f"cube_ai:{password}@tcp(db:3306)/cube_ai?charset=utf8mb4&parseTime=true&loc=UTC")
+        put(app / "mysql-binding", f"mysql+pymysql://cube_ai:{password}@db:3306/cube_ai?charset=utf8mb4")
+        services["db"] = service(
+            db_images.image(ctx, "mysql"),
+            [f"{ctx.data}/mysql:/var/lib/mysql", "./mysql-root:/run/mysql-root:ro",
+             "./mysql-user:/run/mysql-user:ro"],
+            environment=dict(MYSQL_ROOT_PASSWORD_FILE="/run/mysql-root", MYSQL_ROOT_HOST="localhost",
+                             MYSQL_USER="cube_ai", MYSQL_PASSWORD_FILE="/run/mysql-user", MYSQL_DATABASE="cube_ai",
+                             TZ="UTC"),
+            command=["--default-time-zone=+00:00", "--character-set-server=utf8mb4",
+                     "--collation-server=utf8mb4_bin", "--mysqlx=OFF", "--binlog-expire-logs-seconds=604800",
+                     "--max-binlog-size=67108864"],
+            healthcheck=dict(test=["CMD-SHELL", "mysqladmin ping --protocol=tcp -h 127.0.0.1 --silent"],
+                             interval="3s", timeout="3s", retries=45),
+        )
         put(app / "config.yaml", yaml.safe_dump(cfg))
         volumes.extend(f"./{k}:/run/secrets/{k}:ro" for k in ("oidc", *secret_files.values()))
         volumes.extend(
             [
                 "./config.yaml:/etc/cube-ai.yaml:ro",
                 f"/var/lib/cube-edge-{site}/local:/cube:ro",
-                f"{ctx.data}/sqlite:/data",
+                f"{ctx.data}/ai:/data",
             ]
         )
-        bindings["volumes"].append(f"{ctx.data}/sqlite:/data")
+        bindings["volumes"].append("./mysql-binding:/run/mysql-binding:ro")
+        bindings["environment"] = {"CUBE_AI_SQL_URL_FILE": "/run/mysql-binding"}
+        bindings["depends_on"] = {"db": {"condition": "service_healthy"}}
         services["ai"] = service(
             refs["ai"],
             volumes,
@@ -482,13 +506,14 @@ def render_app(ctx, info, d):
             3000,
             extra_hosts=extra_hosts,
             environment={"CUBE_CONFIG": "/etc/cube-ai.yaml"},
+            depends_on={"db": {"condition": "service_healthy"}},
         )
     else:
         leaf.install(ctx, put, run)
         storage = leaf.root(ctx) / "data"
-        db_images = ctx.state.get("database_images", {})
+        resolved = ctx.state.get("database_images", {})
         if ctx.state.get("standalone_images"):
-            require(set(db_images) == {"mongo", "redis"}, "迁入镜像未就绪，请重新执行 bin/up")
+            require(set(resolved) == {"mongo", "redis"}, "迁入镜像未就绪，请重新执行 bin/up")
         native = web.get("native_mongo")
         mongo_url = "mongodb://mongo/sharelatex?replicaSet=overleaf"
         if not native:
@@ -509,11 +534,11 @@ def render_app(ctx, info, d):
         )
         bindings["environment"] = db_env
         if native:
-            services["mongo"] = service(db_images.get("mongo", MONGO), [f"{storage}/mongo:/data/db", f"{storage}/mongo-config:/data/configdb"],
+            services["mongo"] = service(resolved.get("mongo", db_images.image(ctx, "mongo")), [f"{storage}/mongo:/data/db", f"{storage}/mongo-config:/data/configdb"],
                                         command=["--replSet", "overleaf", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.3"])
         else:
             services["mongo"] = service(
-                MONGO,
+                db_images.image(ctx, "mongo"),
                 [
                     f"{storage}/mongo:/data/db",
                     f"{storage}/mongo-config:/data/configdb",
@@ -535,7 +560,7 @@ def render_app(ctx, info, d):
                 ),
             )
         services["redis"] = service(
-            db_images.get("redis", REDIS),
+            resolved.get("redis", db_images.image(ctx, "redis")),
             ["./redis.conf:/redis.conf:ro"],
             command=["redis-server", "/redis.conf", "--appendonly", "no" if web.get("legacy_rdb") else "yes"],
         )
@@ -631,7 +656,8 @@ def render_usage(ctx, info, d):
         etc=str(unified),
         release="cluster",
     )
-    config["database"].update(port=ports["db"], data=str(ctx.data / "mysql"))
+    config["database"].update(port=ports["db"], data=str(ctx.data / "mysql"),
+                              image=db_images.image(ctx, "mysql"))
     config["cube"].update(
         instance=ctx.instance,
         client=site,
@@ -902,7 +928,7 @@ def allocate(ctx, d):
     if "web" not in ctx.state:
         ports = {}
         for key in (
-            ["port", "edge"]
+            ["port"]
             + (["db"] if ctx.kind == "usage" else ["bindings"])
             + (["adapter"] if ctx.kind == "overleaf" else [])
         ):
@@ -928,7 +954,7 @@ def allocate(ctx, d):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind((ip if key == "adapter" else "127.0.0.1", port))
     paths = {
-        "ai": ["sqlite"],
+        "ai": ["mysql", "ai"],
         "usage": ["mysql", "unified", "cluster"],
         "overleaf": [leaf.FOLDER, leaf.FOLDER + "/data",
                      *(leaf.FOLDER + "/data/" + k for k in leaf.DIRS)],
@@ -1029,7 +1055,7 @@ def install_edge(ctx, info, d):
     base, state, script, unit, _ = manifest(ctx)
     edge = ctx.source("Portal") / "edge"
     app = ctx.data / "app"
-    receiver = dict(d["receiver"], port=web["ports"]["edge"])
+    receiver = dict(d["receiver"])
     for k, value in dict(
         site=site,
         host=web["host"],
@@ -1079,11 +1105,10 @@ def install_edge(ctx, info, d):
         web["system"][str(state)] = stamp(state)
         ctx.save()
     system_file(ctx, script, (edge / "replica.py").read_text(), 0o644)
-    tls = ctx.config["tls"]
     system_file(
         ctx,
         unit,
-        template("edge.service", SITE=site, USER=site[-20:], CERT=tls["certificate"], KEY=tls["private_key"]),
+        template("edge.service", SITE=site, USER=site[-20:]),
         0o644,
     )
     run("systemctl", "daemon-reload")
@@ -1091,7 +1116,8 @@ def install_edge(ctx, info, d):
     run("systemctl", "restart", unit.name)
     web["system"][str(state)] = stamp(state)
     ctx.save()
-    wait_for(lambda: (state / "local/status.sock").is_socket(), 15)
+    wait_for(lambda: (state / "local/status.sock").is_socket() and
+             (Path("/run") / unit.stem / "snapshot.sock").is_socket(), 15)
 
 
 def wait_for(test, timeout):
@@ -1106,6 +1132,18 @@ def wait_for(test, timeout):
     raise RuntimeError("等待 Web 组件就绪超时")
 
 
+def ipv6_available():
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as listener:
+            listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            listener.bind(("::", 0))
+        return Path("/proc/net/if_inet6").is_file()
+    except OSError:
+        return False
+
+
 QUIC_FALLBACK = """# Cube Toolkit UDP listener shared by HTTP/3 sites.
 server {
     listen 443 quic reuseport default_server;
@@ -1115,34 +1153,39 @@ server {
 """
 
 
+QUIC_DUAL = QUIC_FALLBACK.replace("    ssl_reject", "    listen [::]:443 quic reuseport default_server;\n    ssl_reject")
+
+
 def reload_nginx(ctx):
-    # QUIC connections need worker affinity. Set reuseport only once per socket,
-    # even when several independently upgraded instances share UDP 443.
+    # Own one reuseport listener per address family across all Overleaf sites.
     shared = NGINX / "00-cube-toolkit-quic.conf"
-    change = False
+    previous = desired = None
     if ctx.kind == "overleaf":
-        present = os.path.lexists(shared)
-        if present:
-            require(shared.resolve() == shared and shared.is_file() and shared.read_text() == QUIC_FALLBACK,
-                    "共享 QUIC 文件不属于 Toolkit")
-        needed = any("listen 443 quic;" in path.read_text()
-                     for path in NGINX.glob("cube-????????-????-????-????-????????????.conf")
-                     if path.is_file() and not path.is_symlink())
-        change = present != needed
-        if change:
-            if needed:
-                put(shared, QUIC_FALLBACK, 0o644)
-            else:
-                shared.unlink()
+        if os.path.lexists(shared):
+            require(shared.resolve() == shared and shared.is_file(), "共享 QUIC 文件异常")
+            previous = shared.read_text()
+            require(previous in (QUIC_FALLBACK, QUIC_DUAL), "共享 QUIC 文件不属于 Toolkit")
+        for path in NGINX.glob("cube-????????-????-????-????-????????????.conf"):
+            if path.is_file() and not path.is_symlink():
+                text = path.read_text()
+                if "listen [::]:443 quic;" in text:
+                    desired = QUIC_DUAL
+                    break
+                if "listen 443 quic;" in text:
+                    desired = QUIC_FALLBACK
+    def apply(value):
+        if value is None:
+            shared.unlink(missing_ok=True)
+        else:
+            put(shared, value, 0o644)
+    if previous != desired:
+        apply(desired)
     try:
         run("nginx", "-t")
         run("systemctl", "reload", "nginx")
     except Exception:
-        if change:
-            if present:
-                put(shared, QUIC_FALLBACK, 0o644)
-            else:
-                shared.unlink()
+        if previous != desired:
+            apply(previous)
         raise
 
 
@@ -1162,7 +1205,12 @@ def site_config(ctx, values):
             quic = "listen 443 quic;\n    http3 on;\n    " + alt
         extra = template("../overleaf/proxy.inc", LOGO=public_files(ctx)[0], QUIC=quic,
                          ALTSVC=alt, TIMEOUTS=timeouts, **values)
-    return template("site.conf", EXTRA=extra, LIMIT=limit, TIMEOUTS=timeouts, **values)
+    text = template("site.conf", EXTRA=extra, LIMIT=limit, TIMEOUTS=timeouts, **values)
+
+    if ipv6_available():
+        text = text.replace("listen 0.0.0.0:443 ssl;", "listen 0.0.0.0:443 ssl;\n    listen [::]:443 ssl;")
+        text = text.replace("listen 443 quic;", "listen 443 quic;\n    listen [::]:443 quic;")
+    return text
 
 
 def proxy(ctx, info):
@@ -1179,7 +1227,6 @@ def proxy(ctx, info):
         KEY=tls["private_key"],
         PORT=ports["port"],
         BINDINGS=ports.get("bindings", ports["port"]),
-        EDGE=ports["edge"],
     )
     text = site_config(ctx, values)
     if ctx.kind == "overleaf":
@@ -1198,10 +1245,10 @@ def proxy(ctx, info):
     previous = path.read_text() if path.exists() else None
     config = output("nginx", "-T", stderr=subprocess.DEVNULL)
     missing = {}
-    for addr in ("0.0.0.0", web["ip"]):
+    for addr in ["0.0.0.0", web["ip"]] + (["[::]"] if "listen [::]:443 ssl;" in text else []):
         spec = r"(?:(?:0\.0\.0\.0|\*):)?" if addr == "0.0.0.0" else re.escape(addr) + ":"
-        if not re.search(r"(?m)^\s*listen\s+" + spec + r"443\s+[^;]*\bdefault_server\b", config):
-            dest = NGINX / ("00-cube-toolkit-" + addr + ".conf")
+        if not re.search(r"(?m)^\s*listen\s+" + spec + r"443\s+ssl\s+[^;]*\bdefault_server\b", config):
+            dest = NGINX / ("00-cube-toolkit-" + ("ipv6" if addr == "[::]" else addr) + ".conf")
             require(not dest.exists() and not dest.is_symlink(), "已存在 Nginx 拒绝站点文件")
             missing[dest] = template("reject.conf", ADDRESS=addr)
     if not previous:
@@ -1226,6 +1273,31 @@ def proxy(ctx, info):
             web["system"].pop(str(path))
             ctx.save()
         raise
+
+
+def migrate_ai(ctx, previous_images):
+    """Bootstrap with the old image's schema on the private network, never publish it."""
+    import sqlite3
+    source = ctx.data / "sqlite/one-api.db"
+    instance = container(ctx, "schema")
+    with tempfile.TemporaryDirectory(dir=ctx.runtime) as tmp:
+        db_path = Path(tmp) / "source.db"
+        with (contextlib.closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src,
+              contextlib.closing(sqlite3.connect(db_path)) as dest):
+            src.backup(dest)
+        override = Path(tmp) / "schema.yaml"
+        put(override, yaml.safe_dump({"services": {"ai": {"image": previous_images["ai"]}}}))
+        compose(ctx, "-f", "compose.yaml", "-f", override,
+                "run", "--rm", "--no-deps", "-d", "--name", instance, "ai")
+        try:
+            wait_for(lambda: subprocess.run(
+                ["docker", "exec", instance, "wget", "-qO", "/dev/null", "http://127.0.0.1:3000/api/status"],
+                capture_output=True).returncode == 0, 120)
+        finally:
+            run("docker", "stop", instance)
+        compose(ctx, "run", "--rm", "-T", "--no-deps", "-v", f"{db_path}:/source.db:ro",
+                "-v", f"{TEMPLATES}/ai_import.py:/app/ai_import.py:ro",
+                "bindings", "python3", "-B", "/app/ai_import.py")
 
 
 def launch_usage(ctx, *, recreate=False):
@@ -1342,7 +1414,9 @@ def remember(ctx, previous_images=None):
     web["mounts"] = {}
     for key, service_cfg in config["services"].items():
         require(service_cfg["container_name"] == container(ctx, key), "容器名称与实例不符")
-        if previous_images and key in ("db", "mongo", "redis"):
+        if previous_images and key in ("db", "mongo", "redis") and not (
+            ctx.kind == "ai" and key == "db" and key not in previous_images and web.get("import_sqlite")
+        ):
             # An older database engine may no longer understand the upgraded files.
             image_id = output("docker", "image", "inspect", service_cfg["image"], "--format", "{{.Id}}")
             require(image_id == previous_images[key], "数据库引擎版本变化，请单独安排数据库迁移")
@@ -1355,7 +1429,8 @@ def remember(ctx, previous_images=None):
         "usage": [
             "unified/secrets/" + k for k in ("instance-key", "portal", "report", "monitor", "csrf", "root")
         ],
-        "ai": ["app/instance_key", "app/session", "app/crypto"],
+        "ai": ["app/" + k for k in ("instance_key", "session", "crypto", "mysql-root", "mysql-user",
+                                    "mysql-dsn", "mysql-binding")],
         "overleaf": [
             "app/" + k
             for k in (
@@ -1505,6 +1580,14 @@ def nest_existing(ctx, moved):
 def update(ctx, previous):
     info, d = deployed(ctx)
     verify(ctx)
+    sqlite_upgrade = ctx.kind == "ai" and str(ctx.data / "sqlite") in ctx.state["web"]["dirs"] and (
+        str(ctx.data / "mysql") not in ctx.state["web"]["dirs"])
+    if sqlite_upgrade:
+        require(ctx.state["status"] == "stopped", "SQLite 切换 MySQL 前先执行 bin/backup 和 bin/stop")
+        require(not any(os.path.lexists(ctx.data / k) for k in ("mysql", "ai")), "目标目录已存在")
+        source = ctx.data / "sqlite/one-api.db"
+        require(source.is_file() and source.resolve() == source and source.stat().st_nlink == 1,
+                "SQLite 数据文件不存在或路径异常")
     migrating = ctx.kind == "overleaf" and not leaf.active(ctx)
     if migrating:
         require(ctx.state["status"] == "stopped", "首次切换内层 Toolkit 请先 bin/backup、bin/stop")
@@ -1530,11 +1613,25 @@ def update(ctx, previous):
         raise
     moved = []
     try:
+        if sqlite_upgrade:
+            ctx.state["web"]["import_sqlite"] = True
+            ctx.save()
         if migrating:
             nest_existing(ctx, moved)
         up(ctx, existing=(info, d), previous_images=images)
         service_images(ctx)
     except Exception as failure:
+        if sqlite_upgrade and str(ctx.data / "mysql") in ctx.state["web"]["dirs"]:
+            # A partially loaded schema must never be reused or silently deleted.
+            compose(ctx, "down", "--timeout", "60")
+            hold = ctx.runtime / ("failed-ai-" + secrets.token_hex(6))
+            hold.mkdir(mode=0o700)
+            for k in ("mysql", "ai"):
+                path = ctx.data / k
+                if str(path) in ctx.state["web"]["dirs"]:
+                    require(stamp(path) == ctx.state["web"]["dirs"][str(path)])
+                    path.rename(hold / k)
+            print("已保留迁移现场", hold)
         if not migrating and leaf.active(ctx):
             env = leaf.root(ctx) / "config/variables.env"
             if env in snapshot and env.read_bytes() != snapshot[env][0]:
@@ -1644,6 +1741,8 @@ def up(ctx, *, existing=None, previous_images=None, sources=None):
             else:
                 restored[key] = image(ctx, key)
         ctx.state["web_images"] = restored
+    if ctx.kind == "ai" and ctx.state.get("web", {}).get("import_sqlite"):
+        require(previous_images and "db" not in previous_images, "SQLite 迁移中断，请核对冷备份并恢复")
     info, d = existing or claim(ctx)
     stage = "preflight"
     try:
@@ -1674,8 +1773,13 @@ def up(ctx, *, existing=None, previous_images=None, sources=None):
             if ctx.kind == "overleaf":
                 launch_leaf(ctx, info)
             else:
+                compose(ctx, "up", "-d", "--wait", "--pull", "never", "db")
+                if web.get("import_sqlite"):
+                    migrate_ai(ctx, previous_images)
+                    web.pop("import_sqlite")
+                    web["skip_image_rollback"] = True
                 flags = ["--force-recreate"] if existing else []
-                compose(ctx, "up", "-d", "--pull", "never", *flags, "ai")
+                compose(ctx, "up", "-d", "--pull", "never", "--no-deps", *flags, "ai")
             wait_for(lambda: app_ready(ctx), 240 if ctx.kind == "overleaf" else 90)
             compose(ctx, "up", "-d", "--pull", "never", "bindings")
         stage = "health"

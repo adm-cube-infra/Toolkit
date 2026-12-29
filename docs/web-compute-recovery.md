@@ -22,7 +22,7 @@ bin/backup
 | 组件 | 持久数据和主机集成材料 | 恢复时重建 |
 | --- | --- | --- |
 | 所有 Web | `data/app` 下的接入回执与凭据，`/etc/cube-edge/<站点>/trust.pem`、存在时的 `/var/lib/cube-edge-<站点>/revoked.json` | Nginx 站点、Compose 文件、绑定路径、系统用户、受限 SSH 入口与边缘服务。旧授权快照不导入，等待管理端重新同步 |
-| AI | `data/sqlite` | AI 与绑定服务容器 |
+| AI | `data/mysql`、`data/ai`、`data/app`。迁移实例另保留切换前的 `data/sqlite` | 本实例 MySQL、AI 与绑定服务容器 |
 | Overleaf | 完整的 `data/ayakaleaf-toolkit/`，含原生命令、配置和内层 `data/{overleaf,mongo,mongo-config,redis,git-bridge}` | Web、MongoDB、Redis、Git Bridge 和绑定服务容器 |
 | Usage | `data/mysql`、`data/unified`、`data/cluster` 与各来源目录。包含 MySQL 内部证书、实例凭据和台账记录 | 保持原端口和 UUID，按门户清单重建采集用户及转发入口，实时目录等下次采集刷新。内部账号按新机分配系统 UID |
 | Compute | `data` 中的安装记录、原登录基线、各 Usage UUID 对应的配置和采集队列。另含 `/root/lab/pre-cache` 中指定的安装脚本与节点密钥、`/var/lib/cube-bindings`、`/etc/cube-node{,-uuid}`、`/etc/cube-push`、`/etc/cube-telemetry`、`/etc/cube-addresses.yaml`、`/etc/sssd/sssd.conf`、`/usr/local/share/ca-certificates/cube.crt`，以及受限的身份关联公钥与 SSSD 映射 | 本机新登录基线归档、PAM/NSS、sudo、SSSD、当前授权副本、转发和采集单元。Python 虚拟环境在 `runtime` 重建。旧机 `before.tgz` 含主机私钥，归档不会包含它 |

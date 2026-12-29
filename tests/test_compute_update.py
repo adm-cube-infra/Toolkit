@@ -48,7 +48,7 @@ class UpdateTest(unittest.TestCase):
         self.api = self.enterContext(patch.object(compute, "api"))
         self.system = self.enterContext(patch.object(compute, "system"))
         self.run = self.enterContext(patch.object(compute.sp, "run"))
-        request = self.enterContext(patch.object(compute.urllib.request, "urlopen"))
+        request = self.enterContext(patch.object(compute, "management_open"))
         self.response = request.return_value.__enter__.return_value
         self.response.geturl.return_value = config["portal"] + "/join/install.py"
         self.trailer = compute.TRAILER + json.dumps(versions) + "\n"

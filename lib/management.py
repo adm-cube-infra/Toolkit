@@ -18,6 +18,7 @@ from uuid import UUID, uuid4
 import yaml
 
 from container_logs import logging_config
+import db_images
 
 LAB = Path("/root/lab")
 NGINX = Path("/etc/nginx/conf.d")
@@ -138,11 +139,12 @@ def configs(ctx):
             c["site"] = {k: site[k] for k in c["site"]}
             if component == "SSO":
                 c["instances"]["sso"] = ids.get("sso", "")
+                c["authentik"]["postgres_image"] = db_images.image(ctx, "postgres")
             elif component == "Portal":
                 c["instances"].update(
                     management=ctx.instance, portal=ids.get("portal", "")
                 )
-                c["portal"].update(cfg["portal"], dsn=f"dbname=cube_portal port={PORT}")
+                c["portal"].update(cfg["portal"], dsn=f"dbname=cube_portal port={PORT} host=/var/lib/cube-portal-socket")
                 c["smtp"] = cfg["smtp"]
                 c["cloudflare"].update(cfg.get("cloudflare", {}))
             else:
@@ -336,7 +338,7 @@ def prepare(ctx, *, restoring=False):
         "git",
         "ca-certificates",
         "openssl",
-        "postgresql",
+        "postgresql-client",
         "python3-psycopg",
         "python3-venv",
         "python3-jwt",
@@ -379,6 +381,8 @@ def prepare(ctx, *, restoring=False):
 
 
 def projects(ctx):
+    if ctx.state.get("pg_container") or "core_ids" not in ctx.state:
+        yield "cube-portal-pg", LAB / "cube-portal-pg"
     yield "auth", LAB / "auth"
     yield "ldap", LAB / "ldap"
     if ctx.config["bmc"]["enabled"]:
@@ -395,6 +399,8 @@ def radius_name():
 
 
 def sso_name(ctx, service):
+    if service == "portal-pg":
+        return f"cube-portal-{UUID(ctx.state['core_ids']['portal'])}-postgresql"
     return f"cube-sso-{UUID(ctx.state['core_ids']['sso'])}-{service}"
 
 
@@ -411,7 +417,9 @@ def verify_projects(ctx, fresh=False):
         ).splitlines()
         expected = {}
         if not fresh:
-            if project in PROJECTS:
+            if project == "cube-portal-pg":
+                expected = {sso_name(ctx, "portal-pg"): "portal-pg"}
+            elif project in PROJECTS:
                 expected = {sso_name(ctx, s): s for s in PROJECTS[project]}
             elif radius:
                 expected = {radius: "radius"}
@@ -460,6 +468,9 @@ def verify_projects(ctx, fresh=False):
                 == folder.resolve(),
                 "Compose 工作目录不匹配 " + name,
             )
+            if project == "cube-portal-pg":
+                require(labels.get(LABEL) == ctx.instance and info["HostConfig"]["NetworkMode"] == "none",
+                        "Portal PostgreSQL 容器归属或网络不符")
             if project in PROJECTS:
                 require(labels.get(LABEL) == ctx.instance, "容器归属冲突 " + name)
             service = labels["com.docker.compose.service"]
@@ -483,7 +494,12 @@ def expected_mounts(ctx, service):
     if service in ("ldap", "radius"):
         return {"/cube.crt": str(base / "ca.crt")}
     if service == "postgresql":
-        return {"/var/lib/postgresql/data": str(base / "auth/database")}
+        mount = "/var/lib/postgresql" if ctx.state.get("pg_container") else "/var/lib/postgresql/data"
+        return {mount: str(base / "auth/database")}
+    if service == "portal-pg":
+        return {"/var/lib/postgresql": str(ctx.data / "portal-pg/db"),
+                "/var/run/postgresql": "/var/lib/cube-portal-socket",
+                "/etc/passwd": str(base / "cube-portal-pg/passwd")}
     require(service in ("server", "worker"), "未登记的管理服务")
     volumes = {
         "/data": "data",
@@ -539,7 +555,11 @@ def verify(ctx):
     ):
         require(path.resolve() == path and not path.is_mount(), "管理数据目录发生变更")
     require(ctx.state["core_ids"]["management"] == ctx.instance, "管理 UUID 不符")
-    if ctx.state.get("pg_version"):
+    if ctx.state.get("pg_container"):
+        if ctx.state.get("pg_version"):
+            import management_pg
+            management_pg.check(ctx)
+    elif ctx.state.get("pg_version"):
         verify_pg_mount(ctx)
         require(
             (ctx.data / "portal-pg/db/PG_VERSION").read_text().strip()
@@ -575,6 +595,7 @@ def setup(ctx):
         write(base / ".instance", ctx.instance)
         LAB.symlink_to(base)
         ctx.state["management_config"] = config_id(ctx)
+        ctx.state["pg_container"] = True
         ctx.state["core_ids"] = {
             "management": ctx.instance,
             "sso": str(uuid4()),
@@ -620,9 +641,15 @@ def configure_compose(ctx, name):
         svc["logging"] = logging_config()
     if name == "auth":
         del cfg["volumes"]
-        cfg["services"]["postgresql"]["volumes"] = [
-            "./database:/var/lib/postgresql/data"
-        ]
+        db = cfg["services"]["postgresql"]
+        db["volumes"] = ["./database:/var/lib/postgresql"]
+        # During initdb the temporary server accepts socket clients before
+        # creation of POSTGRES_DB. Only the final server listens on loopback.
+        db["healthcheck"] = {
+            "test": ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -d "$${POSTGRES_DB}" -U "$${POSTGRES_USER}"'],
+            "interval": "5s", "timeout": "5s", "retries": 36,
+        }
+        db.setdefault("environment", {})["PGDATA"] = "/var/lib/postgresql/18/docker"
         env = LAB / "auth/.env"
         if not env.exists():
             values = (LAB / "cube-sso/.env").read_text()
@@ -738,6 +765,10 @@ def ldap(ctx):
     raise RuntimeError("LDAPS 查询未通过")
 
 
+def native_units(ctx):
+    return [] if ctx.state.get("pg_container") else [pg_unit(ctx)]
+
+
 def pg_unit(ctx):
     return "postgresql@" + ctx.state["pg_version"] + "-cube.service"
 
@@ -768,80 +799,14 @@ def verify_pg_mount(ctx):
                 "Portal 数据库挂载配置不符")
 
 
-def mount_pg(ctx, version):
-    source = ctx.data / "portal-pg"
-    require(source.resolve() == source, "数据库目录含符号链接")
-    source.mkdir(mode=0o700, exist_ok=True)
-    source.chmod(0o711)
-    require(not PG_MOUNT.exists() and not PG_MOUNT.is_symlink(), "数据库挂载点已存在")
-    PG_MOUNT.mkdir(mode=0o700)
-    for path, content in pg_files(ctx, version).items():
-        require(path.resolve() == path and not path.exists(), "数据库挂载单元已存在或路径异常")
-        if path.parent != SYSTEMD:
-            run("install", "-d", "-m755", path.parent)
-        write(path, content, 0o644)
-    run("systemctl", "daemon-reload")
-    # Also remount after a reboot while start.conf is manual (recovery/removal).
-    run("systemctl", "add-wants", "multi-user.target", PG_MOUNT_UNIT)
-    run("systemctl", "start", PG_MOUNT_UNIT)
-    require(source.samefile(PG_MOUNT), "Portal 数据库未挂载")
-
-
 def database(ctx):
-    # Independently managed PostgreSQL cluster. Portal uses Unix peer authentication.
-    pg = PG_MOUNT / "db"
-    version = ctx.state.get("pg_version")
-    if not version:
-        version = str(
-            max(
-                int(p.parent.parent.name)
-                for p in Path("/usr/lib/postgresql").glob("*/bin/postgres")
-            )
-        )
-        mount_pg(ctx, version)
-        require(not pg.exists(), "拒绝接管已有 PostgreSQL 目录")
-        run(
-            "pg_createcluster",
-            "--datadir",
-            pg,
-            "--port",
-            PORT,
-            version,
-            "cube",
-            cwd="/",
-        )
-        ctx.state["pg_version"] = version
-        ctx.save()
-    verify_pg_mount(ctx)
-    run("pg_conftool", version, "cube", "set", "listen_addresses", "")
-    run("systemctl", "daemon-reload")
-    run("systemctl", "start", pg_unit(ctx))
-    cmd = [
-        "runuser",
-        "-u",
-        "postgres",
-        "--",
-        "psql",
-        "-XqAt",
-        "-p",
-        PORT,
-        "-v",
-        "ON_ERROR_STOP=1",
-    ]
-    require(
-        run(*cmd, "-c", "show data_directory", cwd="/") == str(pg),
-        "Portal 数据路径错误",
-    )
-    for role in ("cube-policy", "cube-check", "cube-roles", "root"):
-        if role in ("cube-policy", "cube-check") and not any(
-            r.startswith(role + ":")
-            for r in Path("/etc/passwd").read_text().splitlines()
-        ):
-            run("useradd", "-r", "-M", "-s", "/usr/sbin/nologin", role)
-        if not run(
-            *cmd, "-c", f"SELECT 1 FROM pg_roles WHERE rolname='{role}'", cwd="/"
-        ):
-            run(*cmd, "-c", f'CREATE ROLE "{role}" LOGIN', cwd="/")
+    import management_pg as pg
+    pg.config(ctx)
+    pg.start(ctx)
+    ctx.state["pg_version"] = pg.MAJOR
+    ctx.save()
+    pg.create_roles()
+    cmd = pg.sql()
     if not run(
         *cmd, "-c", "SELECT 1 FROM pg_database WHERE datname='cube_portal'", cwd="/"
     ):
@@ -1061,7 +1026,10 @@ def wait_portal(ctx):
 
 
 def health(ctx):
-    for unit in units(ctx) + ["sssd", "ssh", pg_unit(ctx)]:
+    if ctx.state.get("pg_container"):
+        import management_pg as pg
+        require(run(*pg.sql("-c", "SELECT 1"), cwd="/") == "1", "Portal 数据库未就绪")
+    for unit in units(ctx) + ["sssd", "ssh"] + native_units(ctx):
         require(
             run("systemctl", "is-active", unit) == "active", "管理服务未就绪 " + unit
         )
@@ -1175,7 +1143,8 @@ def stop(ctx):
     )
     for name, folder in reversed(list(projects(ctx))):
         compose(name, folder, "stop", "-t", "90")
-    run("systemctl", "stop", pg_unit(ctx))
+    if not ctx.state.get("pg_container"):
+        run("systemctl", "stop", pg_unit(ctx))
 
 
 def restore_integrations(ctx):
@@ -1218,7 +1187,8 @@ def restore_integrations(ctx):
             write(LAB / "guard/internal.conf", internal)
         else:
             run("install", "-m644", source, dest)
-    write(PG_CONF / ctx.state["pg_version"] / "cube/start.conf", "auto\n", 0o644)
+    if not ctx.state.get("pg_container"):
+        write(PG_CONF / ctx.state["pg_version"] / "cube/start.conf", "auto\n", 0o644)
     run("systemctl", "daemon-reload")
     reload_nginx()
 
@@ -1230,23 +1200,27 @@ def start(ctx):
     recovering = ctx.state.get("recovery_pending")
     if recovering:
         reload_nginx()
-    run("systemctl", "start", pg_unit(ctx))
-    actual = run(
-        "runuser",
-        "-u",
-        "postgres",
-        "--",
-        "psql",
-        "-XqAt",
-        "-p",
-        PORT,
-        "-d",
-        "cube_portal",
-        "-c",
-        "show data_directory",
-        cwd="/",
-    )
-    require(actual == str(PG_MOUNT / "db"), "Portal 实际数据库路径与登记不符")
+    if ctx.state.get("pg_container"):
+        import management_pg as pg
+        pg.start(ctx)
+    else:
+        run("systemctl", "start", pg_unit(ctx))
+        actual = run(
+            "runuser",
+            "-u",
+            "postgres",
+            "--",
+            "psql",
+            "-XqAt",
+            "-p",
+            PORT,
+            "-d",
+            "cube_portal",
+            "-c",
+            "show data_directory",
+            cwd="/",
+        )
+        require(actual == str(PG_MOUNT / "db"), "Portal 实际数据库路径与登记不符")
     compose("auth", LAB / "auth", "up", "-d")
     run(
         "python3",
@@ -1273,7 +1247,6 @@ def start(ctx):
         ctx.save()
     health(ctx)
     if recovering:
-        write(PG_CONF / ctx.state["pg_version"] / "cube/start.conf", "auto\n", 0o644)
         run("systemctl", "daemon-reload")
         ctx.state.pop("recovery_pending")
         ctx.state.pop("ssh_restored", None)
@@ -1308,11 +1281,8 @@ def remove(ctx):
         path = SYSTEMD / name
         shutil.copyfile(path, LAB / "units" / name)
         path.unlink()
-    write(
-        PG_CONF / ctx.state["pg_version"] / "cube/start.conf",
-        "manual\n",
-        0o644,
-    )
+    if not ctx.state.get("pg_container"):
+        write(PG_CONF / ctx.state["pg_version"] / "cube/start.conf", "manual\n", 0o644)
     run("systemctl", "daemon-reload")
     (LAB / "sites").mkdir(mode=0o700, exist_ok=True)
     for name in SITES:
@@ -1334,7 +1304,7 @@ def lifecycle(ctx, action):
                     "-p",
                     "Id,ActiveState",
                     *units(ctx),
-                    pg_unit(ctx),
+                    *native_units(ctx),
                 ],
                 check=True,
             )
@@ -1353,7 +1323,7 @@ def lifecycle(ctx, action):
                     "-n",
                     "60",
                     "_PID=1",
-                    *["UNIT=" + u for u in units(ctx) + [pg_unit(ctx)]],
+                    *["UNIT=" + u for u in units(ctx) + native_units(ctx)],
                 ],
                 check=True,
             )
@@ -1370,12 +1340,20 @@ def lifecycle(ctx, action):
 
 def assert_databases_stopped(ctx):
     # A reboot or an external service restart can make the saved status stale.
-    require(
-        run("systemctl", "show", "-p", "ActiveState", "--value", pg_unit(ctx))
-        == "inactive",
-        "Portal PostgreSQL 尚未停止，拒绝冷备份",
-    )
+    container = ctx.state.get("pg_container")
+    if container:
+        if ctx.state["status"] != "removed":
+            require(run("docker", "inspect", sso_name(ctx, "portal-pg"), "--format",
+                        "{{.State.Running}}") == "false", "Portal PostgreSQL 尚未停止，拒绝冷备份")
+    else:
+        require(
+            run("systemctl", "show", "-p", "ActiveState", "--value", pg_unit(ctx))
+            == "inactive",
+            "Portal PostgreSQL 尚未停止，拒绝冷备份",
+        )
     for path in (ctx.data / "portal-pg/db", ctx.data / "lab/auth/database"):
+        if container:
+            path = path / "18/docker"
         require(
             not (path / "postmaster.pid").exists(),
             "数据库仍在运行或存在未清理的 PID 文件",

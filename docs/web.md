@@ -6,6 +6,8 @@
 
 适用于 Debian 13 的 AMD64、ARM64 主机。AI、Usage、Ayakaleaf 分别使用配置中的 `ai`、`usage`、`overleaf`。本页供负责目标机和门户的管理员使用。
 
+AI 与 Usage 分别使用实例独享的 MySQL，版本与摘要由 `database.lock` 统一指定。旧 AI 实例升级前先阅读 [SQLite 迁移步骤](ai.md#从-sqlite-升级)。
+
 ## 安装前
 
 AI 和 Ayakaleaf 使用 GHCR 时，仍需在本机构建小型账号关联服务。构建容器需要能访问 Debian 软件源。网络较慢时，可在运行命令前用 `export CUBE_DEBIAN_MIRROR=mirrors.tuna.tsinghua.edu.cn` 指定可访问的 Debian 镜像站主机名。应同时提供 /debian 和 /debian-security。该设置只在构建关联服务时生效。
@@ -81,7 +83,7 @@ bin/status
 
 | 应用类型 | 组件 |
 | --- | --- |
-| ai | web、bindings |
+| ai | web、mysql、bindings |
 | usage | web、mysql |
 | ayakaleaf | web、mongo、redis、git-bridge、bindings |
 
@@ -91,3 +93,11 @@ bin/status
 uuid=$(python3 -c 'import json; print(json.load(open("runtime/state.json"))["identity"]["instance"])')
 docker ps -a --filter "label=org.cube.instance=$uuid" --format '{{.Names}} {{.Status}}'
 ```
+
+## 策略接收与证书续期
+
+管理机经固定 IPv4 向站点 HTTPS 入口推送策略。Nginx 校验来源后转入本实例的 `/run/cube-edge-<站点标识>/snapshot.sock`。接收服务核对令牌和实例，写入快照并返回摘要。查询和退出接口使用各自的套接字。应用容器无权挂载策略写入口。
+
+站点证书续期时，先确认证书覆盖原域名，私钥与证书匹配，且新链受调用方信任。替换原路径下的完整链和私钥，保持私钥仅 root 可读。执行 `nginx -t && systemctl reload nginx`，再在门户核对策略回执。仅内容变更不会触发版本升级，cube-edge 不读取站点私钥。若更换 CA，须提前更新所有调用端的信任链，包括 Overleaf 容器访问站点状态适配器时使用的 CA。单独更新管理机的信任不能保证业务回调成功。
+
+启用 IPv6 时，外层用户入口按可用地址族监听。HTTP/3 还需要支持 QUIC 的 Nginx 和 UDP 443。分别用 `curl -4 --http2`、`curl -6 --http2` 和支持 HTTP/3 的 `curl -6 --http3-only` 检查登录页，核对响应码与协议。管理机地址和内部回调仍使用 IPv4。

@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import main
 import management as m
+import management_pg as pg
+from management_update import Undo
 
 
 class ManagementTest(unittest.TestCase):
@@ -33,6 +35,67 @@ class ManagementTest(unittest.TestCase):
             config=cfg, data=self.data, instance=cfg["instance"], state={"core_ids": {"sso": str(uuid4())}}, save=Mock()
         )
 
+    def test_pg_isolated_peer_mapping_and_version(self):
+        self.ctx.root = ROOT
+        self.ctx.state["core_ids"]["portal"] = str(uuid4())
+        self.ctx.state.update(pg_version="18", pg_container=True)
+        users = {name: SimpleNamespace(pw_uid=i, pw_gid=i)
+                 for i, name in enumerate(("postgres", *pg.ROLES), 20)}
+        with (patch.object(pg, "SOCKET", self.data / "socket"),
+              patch.object(pg, "users", return_value=users),
+              patch.object(pg.pwd, "getpwnam", side_effect=users.__getitem__),
+              patch.object(pg.os, "chown")):
+            pg.config(self.ctx)
+            db = yaml.safe_load((pg.folder(self.ctx)/"compose.yaml").read_text())["services"]["portal-pg"]
+            self.assertEqual(db["network_mode"], "none")
+            self.assertNotIn("ports", db)
+            self.assertIn(f"{pg.portal(self.ctx)}:/var/lib/postgresql", db["volumes"])
+            self.assertIn("--auth-local=peer", db["entrypoint"][-1])
+            self.assertTrue(db["image"].startswith("postgres:18."))
+            for path in (pg.portal(self.ctx), pg.auth(self.ctx)):
+                (path/pg.SUFFIX).mkdir(parents=True)
+                (path/pg.SUFFIX/"PG_VERSION").write_text("18")
+            pg.check(self.ctx)
+            users["cube-check"].pw_uid += 100
+            with self.assertRaisesRegex(RuntimeError, "映射"):
+                pg.check(self.ctx)
+            (pg.auth(self.ctx)/pg.SUFFIX/"PG_VERSION").write_text("16")
+            with self.assertRaisesRegex(RuntimeError, "主版本"):
+                pg.check(self.ctx)
+
+    def test_conversion_can_restore_both_stopped_clusters(self):
+        self.ctx.runtime = self.data
+        self.ctx.state.update(pg_version="17", management_dirs={},
+                              core_ids={"sso": str(uuid4()), "portal": str(uuid4())})
+        self.enterContext(patch.object(m, "PG_CONF", self.data / "pg-conf"))
+        self.enterContext(patch.object(m, "SYSTEMD", self.data / "systemd"))
+        self.enterContext(patch.object(pg, "SOCKET", self.data / "socket"))
+        for name in ("run", "assert_databases_stopped", "compose"):
+            self.enterContext(patch.object(m, name))
+        self.enterContext(patch.object(pg, "transfer"))
+        self.enterContext(patch.object(pg, "config"))
+        link = m.SYSTEMD / "multi-user.target.wants" / m.PG_MOUNT_UNIT
+        link.parent.mkdir(parents=True)
+        link.symlink_to(m.SYSTEMD / m.PG_MOUNT_UNIT)
+        for folder, old in ((pg.portal(self.ctx), "17"), (pg.auth(self.ctx), "16")):
+            folder.mkdir(parents=True)
+            (folder / "PG_VERSION").write_text(old)
+        upgrade = pg.Upgrade(self.ctx)
+        upgrade.old_start.parent.mkdir(parents=True)
+        upgrade.old_start.write_text("auto")
+        undo = Undo(upgrade.work)
+        upgrade.dump(undo)
+        self.assertTrue(pg.auth(self.ctx).stat().st_mode & 0o001)
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(upgrade.old_start.read_text().strip(), "manual")
+        (pg.auth(self.ctx) / "PG_VERSION").write_text("18")
+        upgrade.rollback()
+        undo.restore()
+        self.assertEqual((pg.auth(self.ctx) / "PG_VERSION").read_text(), "16")
+        self.assertEqual((pg.portal(self.ctx) / "PG_VERSION").read_text(), "17")
+        self.assertEqual(upgrade.old_start.read_text(), "auto")
+        self.assertTrue(link.is_symlink())
+
     def test_idempotent_credentials(self):
         (self.lab / "auth").mkdir()
         source = self.lab / "cube-sso"
@@ -49,12 +112,15 @@ class ManagementTest(unittest.TestCase):
             self.assertEqual(env.read_bytes(), first)
             self.assertEqual(env.stat().st_mode & 0o777, 0o600)
         auth = yaml.safe_load((self.lab / "auth/compose.yaml").read_text())
+        self.assertEqual(auth["services"]["postgresql"]["environment"]["PGDATA"],
+                         "/var/lib/postgresql/18/docker")
+        self.assertIn("-h 127.0.0.1", auth["services"]["postgresql"]["healthcheck"]["test"][-1])
         for key, service in auth["services"].items():
             self.assertEqual(service["logging"], {"driver": "json-file", "options": {"max-size": "50m", "max-file": "5"}})
             self.assertEqual(service["container_name"], f"cube-sso-{self.ctx.state['core_ids']['sso']}-{key}")
         self.assertEqual(
             auth["services"]["postgresql"]["volumes"],
-            ["./database:/var/lib/postgresql/data"],
+            ["./database:/var/lib/postgresql"],
         )
         self.assertEqual(
             auth["networks"]["default"]["labels"][m.LABEL], self.ctx.instance

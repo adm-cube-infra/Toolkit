@@ -18,5 +18,5 @@ def apply_sql(db, steps):
 if __name__ == "__main__":
     import psycopg
     with psycopg.connect(dbname="cube_portal", port=int(sys.argv[1]),
-                         host="/var/run/postgresql") as db:
+                         host=sys.argv[2]) as db:
         apply_sql(db, json.load(sys.stdin))

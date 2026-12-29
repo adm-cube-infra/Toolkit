@@ -11,7 +11,8 @@
 - 以 root 操作。保留带外控制台或第二条管理员会话。确认本地应急账号能独立登录并提权。安装会修改 PAM、NSS、SSSD、SSH 和 sudo，完成后先用新会话验收，再退出原有连接。
 - 管理机须有固定内网 IPv4、正确的系统时间和 DNS。假设 `host_suffix` 留空，`id.<内网域>` 和 `portal.<内网域>` 均须唯一解析到管理机。`transport: dns` 时，`management.<内网域>` 也须如此。有后缀时将后缀拼在首个标签后，如 `id-west`。内外网域名必须不同。
 - 准备系统信任且覆盖上述 ID 和 Portal 域名的 HTTPS 完整证书链和匹配的无口令私钥。私钥只允许管理员读取。私有 CA 签发的证书须先在所有客户端和管理机建立信任。Toolkit 只引用共享 HTTPS 文件。其后另行生成的内部 CA 用于目录和节点通信。
-- 管理端占用全部 IPv4 的 TCP 443、管理 IP 的 TCP 636 和回环 TCP 9000。Portal 使用本地 PostgreSQL Unix 套接字，端口编号 15432。检查防火墙和路由，只向所需内网开放管理接口。RADIUS 启用后按设备地址限制 UDP 访问。
+- 管理端占用全部 IPv4 接口及系统启用的 IPv6 接口的 TCP 443、管理 IP 的 TCP 636 和回环 TCP 9000。Portal 使用独立 PostgreSQL 容器，仅监听本机 Unix 套接字，端口编号 15432。宿主机只需客户端，首次部署不会安装 PostgreSQL 服务端。检查防火墙和路由，只向所需内网开放管理接口。RADIUS 启用后按设备地址限制 UDP 访问。
+- 双栈时为 ID 和 Portal 配置同一内网主机的 A、AAAA 记录。固定管理地址、接入网络和 LDAP 仍走 IPv4。动态 IPv6 仅需更新 DNS，通配监听无需修改。分别检验 IPv4、IPv6 指向的登录页与回跳，确认 IPv6 对 `/join/install.py`、`/cube-toolkit/`、`/cube-node/` 返回 404 或拒绝连接。不要只用浏览器自动选路测试。管理机为 SSSD 的 Cube 域设置 `lookup_family_order = ipv4_only`。升级时只补充缺失的配置，发现自定义地址族顺序会停止并要求复核。管理机直连 SSH 沿用原 sshd 的监听范围，按[计算节点指南](compute.md)核对双栈。
 - 不可与已有 `/root/lab`、Cube 服务、SSSD 站点、NSS 数据库或同名 Compose 项目混装。检查系统盘空间、实际挂载及备份位置。已手工部署的环境需要单独迁移，不能直接运行本安装器接管。
 
 ## 配置与首次启动
@@ -35,13 +36,14 @@ bin/status
 ## 验收与故障定位
 
 1. 检查 `bin/status` 和 `bin/logs`。后者只显示管理单元状态变更。需要详细诊断时在管理机查看相应 systemd 日志并脱敏。禁止公开完整的 Docker inspect、Compose 展开结果或环境文件。
-2. 确认 `/root/lab` 指向 `本实例 Toolkit 下的 data/lab`，SSO PostgreSQL 挂载为 `lab/auth/database`，Portal PostgreSQL 为同一 UUID 下的 `portal-pg`。以下命令只读取归属、实例标识和运行状态。
+2. 确认 `/root/lab` 指向 `本实例 Toolkit 下的 data/lab`，SSO 和 Portal 使用 `database.lock` 中同一个 PostgreSQL 18 镜像，各自的独立容器分别挂载 `data/lab/auth/database` 和 `data/portal-pg/db`。以下命令只读取归属、实例标识和运行状态。
 
 ```sh
 readlink -f /root/lab
 findmnt -T /root/lab/auth/database
 docker inspect "$(docker compose -p auth ps -aq postgresql)" --format '{{range .Mounts}}{{println .Source .Destination}}{{end}}'
-runuser -u postgres -- psql -X -p 15432 -d cube_portal -c 'SHOW data_directory' -c 'SHOW listen_addresses'
+docker inspect "$(docker compose -p cube-portal-pg ps -aq portal-pg)" --format '{{range .Mounts}}{{println .Source .Destination}}{{end}}'
+runuser -u postgres -- psql -X -h /var/lib/cube-portal-socket -p 15432 -d cube_portal -c 'SHOW data_directory' -c 'SHOW listen_addresses'
 python3 /root/lab/cube-portal/database/identity.py
 systemctl is-active cube-policy cube-slo cube-check cube-push cube-enroll.timer cube-roles.timer sssd ssh
 sshd -t && visudo -c
@@ -69,11 +71,17 @@ sshd -t && visudo -c
 3. Portal 仅按文件名顺序执行 [增量迁移](../migrations/portal)，以数据库事务写入迁移记录和校验值。以往的迁移只读，不能改写、删减或在中间插入。新增迁移须兼容上一版程序，不包含显式事务控制。升级不重跑首次建库、默认用户、密钥生成或权限初始化。
 4. 检查数据库路径、三个核心 UUID、认证就绪、管理服务、门户 API、RADIUS 和接入包回读。成功后运行 `bin/status`，再以真实账号验证登录。用 `bin/plan` 确认没有差异。
 
+### 从原管理端 PostgreSQL 16 与 17 迁入
+
+先在原版本执行 `bin/backup`，把归档移到独立位置。为两套新库、过渡副本和镜像预留空间。新版本 `bin/up` 在停止管理端写入后临时启动旧库，分别导出 SSO 容器内的 16 库和 Portal 宿主机上的 17 库，恢复到两个独立的 18 容器并核验实例。使用逻辑导入，数据库排序规则可能因原主机区域设置不同而变化。不要直接把旧主版本的数据目录挂到新镜像。其他主版本组合和非标准手工部署应单独设计迁移。
+
+旧库与逻辑导出保留在 `runtime/pg-convert-*/`，请按敏感数据保管。原宿主机的 17-cube 集群改为手动启动，原绑定挂载停用。不要再启动该集群。升级不会卸载 PostgreSQL 软件包或关闭机器上的其他数据库。核对实际登录、授权、接入和冷备恢复后再安排旧环境清理。
+
 ### 修改配置
 
 在原配置中修改 HTTPS 证书路径、续签同路径的证书或修改同模式 SMTP 配置后执行 `bin/up`。仅这些变化且实例正在运行时，只重载 Nginx 或重启门户策略服务，失败尝试恢复原配置。外部证书和密码文件的内容由管理员自行备份。修改 `portal.enrollment_network` 需要完整更新，执行前确认来源 IP 仍在允许范围。
 
-变更域名、管理 IP、应急账号、初始管理员邮箱、SMTP 模式、BMC 模块开关与监听端口、Cloudflare 登记或凭据需要单独迁移。升级不会重写 PAM 和 SSH 登录规则，也不执行 PostgreSQL 跨主版本升级。
+变更域名、管理 IP、应急账号、初始管理员邮箱、SMTP 模式、BMC 模块开关与监听端口、Cloudflare 登记或凭据需要单独迁移。升级不会重写 PAM 和 SSH 登录规则。
 
 ### 失败处理
 
@@ -83,7 +91,7 @@ sshd -t && visudo -c
 
 ## 管理节点容器命名
 
-SSO 使用 `cube-sso-<SSO UUID>-<组件>`，组件为 `postgresql`、`server`、`worker` 和 `ldap`。管理节点与 SSO 各有自己的 UUID。
+Portal 使用 `cube-portal-<Portal UUID>-postgresql`。SSO 使用 `cube-sso-<SSO UUID>-<组件>`，组件为 `postgresql`、`server`、`worker` 和 `ldap`。管理节点与 SSO 各有自己的 UUID。
 
 多台 BMC 共用 `cube-bmc-<Outpost UUID>-radius`。UUID 来自 authentik 的 Cube BMC Outpost，与单台设备的 UUID 分开保存。增删设备时容器名保持不变。Compose 项目仍为 `cube-bmc-radius`。
 

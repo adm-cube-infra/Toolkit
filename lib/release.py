@@ -41,16 +41,24 @@ def target(ctx):
         active.append(leaf.REPO)
     refs = pins(ctx.root)
     files = {}
-    for section in (() if kind == "compute" else ("tls", "smtp", "cloudflare")):
+    for section in (() if kind == "compute" else ("smtp", "cloudflare")):
         for key, path in (cfg.get(section) or {}).items():
-            if path and (section == "tls" or key.endswith("_file")):
+            if path and key.endswith("_file"):
                 files[section + "." + key] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
     digest = hashlib.sha256()
     folders = [ctx.root / "lib" / ("web.py" if kind in IMAGES else kind + ".py")]
     folders.append(ctx.root / "lib/host_identity.py")
     if kind == "management" or kind in IMAGES:
         folders.append(ctx.root / "lib/container_logs.py")
+    if kind != "compute":
+        folders.append(ctx.root / "lib/db_images.py")
+        import db_images
+        for key in {"management": ("postgres",), "ai": ("mysql",), "usage": ("mysql",),
+                    "overleaf": ("mongo", "redis")}.get(kind, ()):
+            if key not in ctx.state.get("standalone_images", {}):
+                digest.update(db_images.image(ctx, key).encode() + b"\0")
     if kind == "management":
+        folders.append(ctx.root / "lib/management_pg.py")
         folders += [ctx.root / "lib/management_update.py", ctx.root / "lib/management_recovery.py", ctx.root / "lib/migrate.py", ctx.root / "templates/management",
                     ctx.root / "migrations/portal"]
     elif kind in IMAGES:

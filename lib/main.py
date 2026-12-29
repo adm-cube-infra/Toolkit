@@ -357,7 +357,11 @@ class Context:
                     finally:
                         self.config = desired
                 m.update(self, previous)
-                s["previous"] = before
+                # A pre-MySQL binding image only understands SQLite.
+                if self.kind == "ai" and s.get("web", {}).pop("skip_image_rollback", False):
+                    s.pop("previous", None)
+                else:
+                    s["previous"] = before
             else:
                 m.prepare(self)
                 m.up(self)

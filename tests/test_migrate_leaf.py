@@ -111,3 +111,120 @@ SIBLING_CONTAINERS_ENABLED=false
             self.assertEqual(len(calls), 1)
             self.assertIn("--rm", calls[0])
             self.assertIn("CUBE_ADOPT_INSTANCE_UUID=" + ctx.instance, calls[0])
+
+    def test_idle_compile(self):
+        ctx = main.Context("migrate")
+        ctx.config["sandboxed_compiles"] = True
+        project = "a" * 24 + "-" + "b" * 24
+        src = leaf.root(ctx) / "data/overleaf/data/compiles" / project
+        mount = dict(Type="bind", Source=str(src), Destination="/compile")
+        row = dict(Name="/project-" + project + "-" + "d" * 32,
+                   State=dict(Status="exited", Running=False),
+                   HostConfig=dict(RestartPolicy=dict(Name="no")), Mounts=[mount])
+        self.assertTrue(leaf.idle_compile(ctx, row))
+        for change in [dict(State=dict(Status="running", Running=True)),
+                       dict(HostConfig=dict(RestartPolicy=dict(Name="always"))),
+                       dict(Mounts=[mount, mount]), dict(Name="/other"),
+                       dict(Mounts=[dict(mount, Source=str(ctx.data))]),
+                       dict(Mounts=[dict(mount, Destination="/other")])]:
+            self.assertFalse(leaf.idle_compile(ctx, row | change))
+        ctx.config["sandboxed_compiles"] = False
+        self.assertFalse(leaf.idle_compile(ctx, row))
+
+    def test_source_patch_tags_independent(self):
+        path = self.cfg / "overleaf.rc"
+        template = path.read_text()
+        for mongo in ("8.0", "8.0.38"):
+            for redis in ("redis:7.4", "redis:7.4.12"):
+                with self.subTest(mongo=mongo, redis=redis):
+                    path.write_text(template.replace("8.0", mongo).replace("redis:7.4", redis))
+                    ctx = main.Context("migrate")
+                    leaf.migrate(ctx, self.src, check=True)
+                    self.assertEqual(leaf.db_images(self.cfg)[1],
+                                     {"mongo": "mongo:" + mongo, "redis": redis})
+                    self.assertFalse(ctx.record.exists() or ctx.data.exists())
+
+    def test_custom_refs_and_registry_port(self):
+        rc = self.cfg / "overleaf.rc"
+        rc.write_text(rc.read_text().replace("8.0", "'8.0.38' # tag").replace("redis:7.4", "redis:7.4.12")
+                      + "MONGO_IMAGE=registry.example.org:5000/data/mongo\n")
+        self.run_copy()
+        self.assertEqual(main.Context("up").state["standalone_images"],
+                         {"mongo": "registry.example.org:5000/data/mongo:8.0.38", "redis": "redis:7.4.12"})
+
+    def test_dont_evaluate_rc(self):
+        rc = self.cfg / "overleaf.rc"
+        for image in ["$(touch /tmp/bad)", "x;false", "a@b", "--bad", "`id`", "a:1\\nX=1", "a:$VAR"]:
+            with self.subTest(image=image):
+                with self.assertRaises(ValueError):
+                    rc.write_text("MONGO_VERSION=8.0\nREDIS_IMAGE='" + image + "'\n")
+                    leaf.db_images(self.cfg)
+
+    def test_check_without_stopping_or_registering(self):
+        (self.data / "mongo/mongod.lock").write_text("123")
+        ctx = main.Context("migrate")
+        with patch.object(leaf, "offline", side_effect=AssertionError):
+            leaf.migrate(ctx, self.src, check=True)
+        self.assertFalse(ctx.record.exists() or ctx.data.exists() or (ctx.runtime / "migrate.pending").exists())
+
+    def test_owner_failure(self):
+        write = main.write
+        def inject(path, data):
+            if path.name == ".owner":
+                raise OSError(28, "no space")
+            write(path, data)
+        with patch.object(main, "write", inject), self.assertRaises(OSError):
+            self.run_copy()
+        self.assertFalse((self.dst / "data").exists())
+        self.run_copy()
+        self.assertEqual(main.Context("up").state["status"], "new")
+
+    def interrupt_copy(self):
+        ctx = main.Context("migrate")
+        with patch.object(main.Context, "save", side_effect=OSError(28, "no space")), self.assertRaises(OSError):
+            self.run_copy()
+        self.assertTrue((ctx.data / ".owner").is_file())
+        self.assertFalse(ctx.record.exists())
+        with self.assertRaisesRegex(ValueError, "已落地"):
+            main.Context("up")
+        return ctx
+
+    def test_resume_after_rename(self):
+        ctx = self.interrupt_copy()
+        identity = main.stamp(ctx.data)
+        with patch.object(leaf.subprocess, "run", side_effect=AssertionError):
+            self.run_copy()
+        self.assertEqual(main.Context("up").state["directory"], identity)
+
+    def test_resume_changed_source_rejected(self):
+        ctx = self.interrupt_copy()
+        (self.data / "overleaf/data/new").touch()
+        with self.assertRaisesRegex(ValueError, "变化"):
+            self.run_copy()
+        self.assertFalse(ctx.record.exists())
+
+    def test_resume_changed_copy_rejected(self):
+        ctx = self.interrupt_copy()
+        (leaf.root(ctx) / "data/mongo/WiredTiger").write_text("changed")
+        with self.assertRaisesRegex(ValueError, "变化"):
+            self.run_copy()
+        self.assertFalse(ctx.record.exists())
+
+    def test_resume_foreign_marker_rejected(self):
+        ctx = self.interrupt_copy()
+        (ctx.data / ".owner").write_text("untrusted")
+        with self.assertRaisesRegex(ValueError, "拒绝接管"):
+            self.run_copy()
+
+    def test_resolve_once(self):
+        ctx = main.Context("migrate")
+        ctx.state["standalone_images"] = {"mongo": "mongo:8.0.38", "redis": "redis:7.4.12"}
+        pins = {n:n+"@sha256:"+"a"*64 for n in ("mongo","redis")}
+        with patch.object(web.subprocess, "run", return_value=type("Result", (), {"returncode": 1})), \
+             patch.object(web, "output", side_effect=['["'+p+'"]' for p in pins.values()]), \
+             patch.object(web, "run") as run:
+            web.lock_database_images(ctx)
+            self.assertEqual(ctx.state["database_images"], pins)
+            web.lock_database_images(ctx)
+            self.assertEqual([c.args[2] for c in run.call_args_list],
+                             ["mongo:8.0.38", "redis:7.4.12", *pins.values()])

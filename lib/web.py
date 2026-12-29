@@ -298,6 +298,35 @@ def image(ctx, key, source=None):
     return ref
 
 
+def lock_database_images(ctx):
+    """Keep the original references and pin resolved digests for every future boot."""
+    images = ctx.state.get("standalone_images", {})
+    if not images:
+        return
+    pinned = ctx.state.setdefault("database_images", {})
+    for key, original in images.items():
+        ref = pinned.get(key, original)
+        result = subprocess.run(["docker", "image", "inspect", ref, "--format", "{{json .RepoDigests}}"],
+                                capture_output=True, text=True)
+        if result.returncode:
+            print("拉取旧站数据库镜像", ref, flush=True)
+            run("docker", "pull", ref)
+        if key in pinned:
+            continue
+        digests = json.loads(output("docker", "image", "inspect", ref, "--format", "{{json .RepoDigests}}")) or []
+        repo = ref.split("@")[0]
+        if ":" in repo.rsplit("/", 1)[-1]:
+            repo = repo.rsplit(":", 1)[0]
+        def normalized(name):
+            return name.removeprefix("docker.io/").removeprefix("library/")
+        candidates = [d for d in digests if normalized(d.split("@")[0]) == normalized(repo)
+                      and re.fullmatch(r".+@sha256:[a-f0-9]{64}", d)]
+        require(candidates, "旧站镜像缺少可恢复的仓库摘要，请先核对镜像并拉取 " + ref)
+        pinned[key] = ref if "@" in ref else candidates[0]
+        ctx.save()
+        print("已固定", key, pinned[key], flush=True)
+
+
 def prepare(ctx):
     missing = []
     for binary, packages in {
@@ -345,6 +374,7 @@ def prepare(ctx):
         refs["bindings"] = image(ctx, "bindings", edge / "binding-site")
     if ctx.kind == "overleaf":
         ctx.source(leaf.REPO)
+        lock_database_images(ctx)
         with tempfile.TemporaryDirectory() as tmp:
             if build:
                 run(
@@ -456,6 +486,9 @@ def render_app(ctx, info, d):
     else:
         leaf.install(ctx, put, run)
         storage = leaf.root(ctx) / "data"
+        db_images = ctx.state.get("database_images", {})
+        if ctx.state.get("standalone_images"):
+            require(set(db_images) == {"mongo", "redis"}, "迁入镜像未就绪，请重新执行 bin/up")
         native = web.get("native_mongo")
         mongo_url = "mongodb://mongo/sharelatex?replicaSet=overleaf"
         if not native:
@@ -476,7 +509,7 @@ def render_app(ctx, info, d):
         )
         bindings["environment"] = db_env
         if native:
-            services["mongo"] = service(MONGO, [f"{storage}/mongo:/data/db", f"{storage}/mongo-config:/data/configdb"],
+            services["mongo"] = service(db_images.get("mongo", MONGO), [f"{storage}/mongo:/data/db", f"{storage}/mongo-config:/data/configdb"],
                                         command=["--replSet", "overleaf", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.3"])
         else:
             services["mongo"] = service(
@@ -502,7 +535,7 @@ def render_app(ctx, info, d):
                 ),
             )
         services["redis"] = service(
-            REDIS,
+            db_images.get("redis", REDIS),
             ["./redis.conf:/redis.conf:ro"],
             command=["redis-server", "/redis.conf", "--appendonly", "no" if web.get("legacy_rdb") else "yes"],
         )
@@ -801,6 +834,8 @@ def inspect_docker(ctx, web):
     for row in json.loads(output("docker", "inspect", *ids)) if ids else []:
         labels = row["Config"].get("Labels") or {}
         if labels.get("com.docker.compose.project") != name(ctx):
+            if "com.docker.compose.project" not in labels and leaf.idle_compile(ctx, row):
+                continue
             for mount in row["Mounts"]:
                 if not mount.get("Source"):
                     continue
@@ -1812,6 +1847,9 @@ def lifecycle(ctx, action):
     elif action in ("stop", "restart", "start"):
         require(not ctx.state["web"].get("removing"), "请先完成移除")
         if action != "start":
+            if leaf.active(ctx):
+                # Drain clients before Compose stops MongoDB and Redis.
+                compose(ctx, "stop", "--timeout", "60", "sharelatex", "git-bridge", "bindings")
             compose(ctx, "stop", "--timeout", "60")
             run("systemctl", "stop", unit)
         if action != "stop":

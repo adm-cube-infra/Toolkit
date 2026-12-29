@@ -1,8 +1,12 @@
 #!/bin/bash
 set -eu
 umask 077
-if [ "${0##*/}" = migrate ] && [ "$#" = 1 ]; then
-  case "$1" in /*) ;; "") echo "缺少旧站目录" >&2; exit 1;; *) set -- "$PWD/$1";; esac
+if [ "${0##*/}" = migrate ]; then
+  flags=()
+  if [ "${1:-}" = --check ]; then flags=(--check); shift; fi
+  if [ "$#" != 1 ] || [ -z "$1" ]; then echo '用法 bin/migrate [--check] /旧站目录' >&2; exit 1; fi
+  case "$1" in /*) source_dir=$1;; *) source_dir=$PWD/$1;; esac
+  set -- "${flags[@]}" "$source_dir"
 fi
 cd "$(dirname "$0")/.."
 if [ "$(id -u)" != 0 ];then echo '需要 root' >&2;exit 1;fi

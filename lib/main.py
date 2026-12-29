@@ -133,9 +133,31 @@ class Context:
         if not restore_from:
             self.verify()
 
+    def pending_migration(self):
+        marker = self.runtime / "migrate.pending"
+        error = "迁移现场不完整或不匹配，拒绝接管，保留原目录，请改用空白目标目录"
+        require(marker.is_file() and marker.resolve() == marker and marker.stat().st_nlink == 1, error)
+        try:
+            journal = json.loads(marker.read_bytes())
+            state = journal["state"]
+            owner = self.data / ".owner"
+            require(state["identity"] == self.identity and state["directory"] == stamp(self.data)
+                    and owner.is_file() and owner.resolve() == owner and owner.stat().st_nlink == 1
+                    and owner.read_text() == state["owner"] and state["status"] == "new"
+                    and re.fullmatch("[a-f0-9]{64}", journal["fingerprint"]), error)
+            for path, expected in state["standalone_dirs"].items():
+                require(Path(path).resolve().is_relative_to(self.data) and stamp(Path(path)) == expected, error)
+        except (KeyError, TypeError, OSError, ValueError) as exc:
+            raise ValueError(error) from exc
+        return journal
+
     def verify(self):
         guard_path(self.data)
         if not self.state:
+            if (self.runtime / "migrate.pending").exists() and self.data.exists():
+                self.pending_migration()
+                require(self.action == "migrate", "副本已落地，请对同一冷副本重新执行 bin/migrate 以核验并完成登记")
+                return
             require(self.action == "migrate" or not (self.runtime / "migrate.pending").exists(),
                     "旧站迁移未完成，请重新执行 bin/migrate，拒绝初始化空站")
             require(not self.data.exists(), "数据目录已存在，拒绝接管")
@@ -151,7 +173,7 @@ class Context:
     def save(self):
         write(self.record, json.dumps(self.state, indent=2, ensure_ascii=False) + "\n")
 
-    def register(self, staged=None):
+    def register(self, staged=None, fingerprint=None):
         if self.state:
             return
         if staged is None:
@@ -163,14 +185,17 @@ class Context:
             self.state["standalone_dirs"] = {
                 str(self.data / d.relative_to(staged)): stamp(d) for d in dirs
             }
-            staged.rename(self.data)
+            self.state["standalone_images"] = leaf.db_images(staged / leaf.FOLDER / "config")[1]
         self.state.update(
             identity=self.identity,
-            directory=stamp(self.data),
+            directory=stamp(staged or self.data),
             owner=str(uuid.uuid4()),
             status="new",
         )
-        write(self.data / ".owner", self.state["owner"])
+        write((staged or self.data) / ".owner", self.state["owner"])
+        if staged is not None:
+            write(self.runtime / "migrate.pending", json.dumps({"fingerprint": fingerprint, "state": self.state}))
+            staged.rename(self.data)
         self.save()
 
     def source(self, name):
@@ -405,19 +430,22 @@ def main():
             return rekey.run(Context("rekey-hosts"), sys.argv[2:])
     if sys.argv[1:2] == ["migrate"]:
         import leaf
-        require(len(sys.argv) == 3, "用法 bin/migrate /旧站/overleaf-toolkit")
+        check = sys.argv[2:3] == ["--check"]
+        require(len(sys.argv) == (4 if check else 3), "用法 bin/migrate [--check] /旧站目录")
         with open("/run/cube-toolkit.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             ctx = Context("migrate")
             require(ctx.kind == "overleaf" and ctx.config.get("token") and not ctx.state,
                     "只支持使用门户新发的 Overleaf 配置迁入空实例")
             pending = ctx.runtime / "migrate.pending"
-            write(pending, ctx.instance)
+            if not check and not ctx.data.exists():
+                write(pending, ctx.instance)
             ctx.module.check_config(ctx)
-            source = Path(sys.argv[2]).resolve(strict=True)
+            source = Path(sys.argv[-1]).resolve(strict=True)
             guard_path(source / "data")
-            leaf.migrate(ctx, source)
-            pending.unlink()
+            leaf.migrate(ctx, source, check=check)
+            if not check:
+                pending.unlink()
             return
     if sys.argv[1:2] == ["restore"]:
         with open("/run/cube-toolkit.lock", "a") as lock:

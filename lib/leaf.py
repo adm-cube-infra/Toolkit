@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -73,6 +75,8 @@ def install(ctx, put, run):
     sandbox = ctx.config.get("sandboxed_compiles", False)
     if type(sandbox) is not bool:
         raise ValueError("sandboxed_compiles 必须为布尔值")
+    refs = ctx.state.get("standalone_images", {"mongo": "mongo:8.0", "redis": "redis:7.4"})
+    mongo_image, mongo_tag = refs["mongo"].split("@")[0].rsplit(":", 1)
     # The outer launcher owns replica-set initialization and image pinning.
     put(cfg / "overleaf.rc", f"""PROJECT_NAME=cube-{ctx.instance}
 SERVER_PRO=true
@@ -80,16 +84,18 @@ OVERLEAF_LISTEN_IP=127.0.0.1
 OVERLEAF_PORT={port}
 OVERLEAF_DATA_PATH=data/overleaf
 MONGO_ENABLED=false
-MONGO_IMAGE=mongo
-MONGO_VERSION=8.0
+MONGO_IMAGE={mongo_image}
+MONGO_VERSION={mongo_tag}
 MONGO_DATA_PATH=data/mongo
 REDIS_ENABLED=true
+REDIS_IMAGE={refs["redis"]}
 REDIS_AOF_PERSISTENCE={str(not ctx.state["web"].get("legacy_rdb")).lower()}
 REDIS_DATA_PATH=data/redis
 GIT_BRIDGE_ENABLED=true
 GIT_BRIDGE_DATA_PATH=data/git-bridge
 NGINX_ENABLED=false
 SIBLING_CONTAINERS_ENABLED={str(sandbox).lower()}
+SIBLING_CONTAINERS_PULL=false
 DOCKER_SOCKET_PATH=/run/docker.sock
 """)
     ctx.state["web"]["nested_leaf"] = True
@@ -110,7 +116,39 @@ def logo(data, toolkit):
     return image
 
 
-def standalone(folder, config):
+def db_images(cfg):
+    """Read literal image references without evaluating a legacy shell script."""
+    rc = {}
+    fields = {"MONGO_IMAGE", "MONGO_VERSION", "REDIS_IMAGE", "SIBLING_CONTAINERS_ENABLED",
+              "MONGO_ENABLED", "REDIS_ENABLED", "GIT_BRIDGE_ENABLED", "REDIS_AOF_PERSISTENCE",
+              "OVERLEAF_DATA_PATH", "MONGO_DATA_PATH", "REDIS_DATA_PATH", "GIT_BRIDGE_DATA_PATH"}
+    for line in (cfg / "overleaf.rc").read_text().splitlines():
+        name, sep, value = line.strip().removeprefix("export ").partition("=")
+        name = name.strip()
+        if not sep or name not in fields:
+            continue
+        values = shlex.split(value, comments=True)
+        if len(values) > 1 or name in rc:
+            raise ValueError("旧站配置值不明确 " + name)
+        rc[name] = values[0] if values else ""
+    repo = rc.get("MONGO_IMAGE", "mongo")
+    tag = rc.get("MONGO_VERSION")
+    if not tag and re.fullmatch(r"mongo:[0-9]+[.].+", repo):
+        repo, tag = repo.split(":", 1)
+    redis = rc.get("REDIS_IMAGE", "")
+    # These fields are also rendered into a shell configuration file.
+    image_path = r"(?:(?:[a-z0-9][a-z0-9.-]*)(?::[0-9]+)?/)?[a-z0-9]+(?:[._/-]+[a-z0-9]+)*"
+    digest = r"@sha256:[0-9a-f]{64}"
+    if not re.fullmatch(image_path, repo):
+        raise ValueError("MONGO_IMAGE 需填写镜像仓库名")
+    if not tag or not re.fullmatch(r"[0-9]+[.][a-zA-Z0-9_.-]+(?:" + digest + ")?", tag):
+        raise ValueError("MONGO_VERSION 需填写带主次版本的镜像标签")
+    if not re.fullmatch(image_path + r"(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]*)?(?:" + digest + ")?", redis):
+        raise ValueError("REDIS_IMAGE 需填写镜像引用")
+    return rc, {"mongo": repo + ":" + tag, "redis": redis}
+
+
+def standalone(folder, config, *, live=False):
     """Recognise only a cold copy of the supported native standalone layout."""
     cfg, data = folder / "config", folder / "data"
 
@@ -130,13 +168,9 @@ def standalone(folder, config):
     for p in cfg.iterdir():
         check(p.is_file() and not p.is_symlink() and p.stat().st_nlink == 1, str(p))
     check((cfg / "version").read_text().strip() == "6.3.4", "仅支持 6.3.4")
-    rc = {}
-    for line in (cfg / "overleaf.rc").read_text().splitlines():
-        if "=" in line and not line.lstrip().startswith("#"):
-            k, v = line.split("=", 1)
-            rc[k.strip()] = v.strip().strip("'\"")
-    for k, v in dict(MONGO_ENABLED="true", MONGO_VERSION="8.0", REDIS_ENABLED="true",
-                     REDIS_IMAGE="redis:7.4", REDIS_AOF_PERSISTENCE="true", GIT_BRIDGE_ENABLED="true",
+    rc, _ = db_images(cfg)
+    for k, v in dict(MONGO_ENABLED="true", REDIS_ENABLED="true",
+                     REDIS_AOF_PERSISTENCE="true", GIT_BRIDGE_ENABLED="true",
                      OVERLEAF_DATA_PATH="data/overleaf", MONGO_DATA_PATH="data/mongo",
                      REDIS_DATA_PATH="data/redis", GIT_BRIDGE_DATA_PATH="data/git-bridge").items():
         check(rc.get(k) == v, k)
@@ -153,6 +187,8 @@ def standalone(folder, config):
     check(not any(s.startswith(("CUBE_", "OVERLEAF_MONGO_URL=", "MONGO_URL="))
                   for s in env.splitlines()), "存在托管配置或外部数据库")
     lock = data / "mongo/mongod.lock"
+    if live:
+        return
     check(not lock.is_symlink() and lock.is_file() and not lock.stat().st_size, "MongoDB 未正常停机")
     manifest = data / "redis/appendonlydir/appendonly.aof.manifest"
     for line in manifest.read_text().splitlines():
@@ -162,7 +198,29 @@ def standalone(folder, config):
     return [folder, data, *(data / d for d in DIRS if d != "mongo-config")]
 
 
+def idle_compile(ctx, row):
+    """CLSI keeps stopped per-project containers for reuse after a compile."""
+    match = re.fullmatch(r"/project-([0-9a-f]{24}(?:-[0-9a-f]{24})?)-[0-9a-f]{32}", row["Name"])
+    if not match or ctx.kind != "overleaf" or not ctx.config.get("sandboxed_compiles"):
+        return False
+    state = row.get("State", {})
+    if state.get("Status") != "exited" or state.get("Running") is not False:
+        return False
+    if row.get("HostConfig", {}).get("RestartPolicy", {}).get("Name") != "no":
+        return False
+    if len(row["Mounts"]) != 1:
+        return False
+    mount = row["Mounts"][0]
+    source = root(ctx) / "data/overleaf/data/compiles" / match[1]
+    return (mount.get("Type") == "bind" and mount.get("Destination") == "/compile"
+            and mount.get("Source") == str(source) and source.resolve() == source)
+
+
 def offline(source):
+    if not shutil.which("docker"):
+        if Path("/run/docker.sock").exists():
+            raise ValueError("检测到 Docker 套接字，需安装 docker 命令以确认旧站停机")
+        return
     ids = subprocess.check_output(["docker", "ps", "-q", "--no-trunc"], text=True).split()
     if not ids:
         return
@@ -196,13 +254,45 @@ def raise_walk_error(error):
     raise error
 
 
-def migrate(ctx, source):
+def migration_digest(files):
+    h = hashlib.sha256()
+    for path, (mode, uid, gid, digest) in sorted(files.items()):
+        h.update(json.dumps([str(path), mode, uid, gid, digest.hex() if digest else None]).encode())
+    return h.hexdigest()
+
+
+def migrate(ctx, source, *, check=False):
     if source.is_relative_to(ctx.root) or ctx.root.is_relative_to(source):
         raise ValueError("新旧 Toolkit 目录不可重叠")
-    offline(source)
-    standalone(source, ctx.config)
+    if not check:
+        offline(source)
+    standalone(source, ctx.config, live=check)
+    _, refs = db_images(source / "config")
+    print("沿用旧站镜像", refs["mongo"], refs["redis"])
+    if check:
+        size = sum(p.stat().st_size for d in ("config", "data") for p in (source / d).rglob("*")
+                   if p.is_file() and not p.is_symlink())
+        free = shutil.disk_usage(ctx.root).free
+        print("预计复制字节", size, "目标可用字节", free)
+        if free < size:
+            raise ValueError("空间不足，请额外预留镜像与数据库运行空间")
+        print("配置预检通过。未检查旧站运行状态、镜像可用性或数据兼容性。")
+        return
     print("正在核对旧站配置、数据库和工程文件，目标实例", ctx.instance, flush=True)
     expected = fingerprint(source)
+    if ctx.data.exists():
+        journal = ctx.pending_migration()
+        if (migration_digest(expected) != journal["fingerprint"]
+                or {p.name for p in ctx.data.iterdir()} != {FOLDER, ".owner"}
+                or {p.name for p in root(ctx).iterdir()} != {"config", "data"}
+                or fingerprint(root(ctx)) != expected):
+            raise ValueError("源站或落地副本已变化，请保留现场并使用空白新目录")
+        offline(source)
+        ctx.verify()
+        ctx.state = journal["state"]
+        ctx.save()
+        print("已核验并完成中断的迁移。请执行 bin/up。")
+        return
     with tempfile.TemporaryDirectory(dir=ctx.runtime, prefix="migrate-") as temp:
         staged = Path(temp) / "data"
         target = staged / FOLDER
@@ -216,5 +306,5 @@ def migrate(ctx, source):
         ctx.verify()
         if ctx.config != yaml.safe_load(ctx.file.read_text()):
             raise ValueError("迁移过程中 config.yaml 发生变化")
-        ctx.register(staged)
+        ctx.register(staged, migration_digest(expected))
     print("已核对并复制旧站。保持旧站离线，确认域名和 Nginx 后运行 bin/up。")

@@ -31,7 +31,7 @@ apt-get update
 apt-get install -y git gpgv ca-certificates python3 python3-yaml openssl openssh-server
 git clone https://github.com/adm-cube-infra/Toolkit.git "$dir"
 cd "$dir"
-bin/select-version v0.1.0-rc.13
+bin/select-version v0.1.0-rc.14
 bin/version
 ```
 

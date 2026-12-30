@@ -8,6 +8,28 @@
 
 Overleaf 使用锁定的 [Ayakaleaf-toolkit](https://github.com/adm-cube-infra/Ayakaleaf-toolkit)，内层目录为 `data/ayakaleaf-toolkit/`。从原平铺布局升级时，先在**旧版本**执行 `bin/backup`、`bin/stop`，再切换外层版本。详见[内层配置、Logo 和 HTTP/3](overleaf.md#overleaf-的内层-toolkit)。
 
+## RC16 同名重发
+
+重发版锁摘要前缀为 `ba3444faa9d8`，BMC 源码为 [27d6be9](https://github.com/adm-cube-infra/BMC/commit/27d6be934e10ff66280ad645147118d11efa4c66)。本次修复按域名登记 BMC 后目录同步失败的问题。业务镜像和数据库版本不变。新克隆直接按下文选版。
+
+已检出首版 RC16 的目录，先运行 `bin/version`。如果当前目标是 `0915ee6ad75f`，在该目录执行以下命令。只有标签对象与首版完全一致时才移除本地旧标签。已应用的版本记录在完成更新后才会变化。
+
+```bash
+set -e
+ref=refs/tags/v0.1.0-rc.16
+old=6b0f09c7c3d0c4f06592c46dfdec2671520890ee
+if [ "$(git rev-parse --verify -q "$ref")" = "$old" ]; then
+    git update-ref -d "$ref" "$old"
+fi
+bin/select-version v0.1.0-rc.16
+bin/version
+bin/plan
+```
+
+核对目标锁摘要和更新计划，手动冷备后先在启用 BMC 的管理机执行 `bin/up`。若已有待生效策略，观察该版本的回执与 RADIUS 健康状态，再测设备登录和拒绝。无需重建 BMC 实例。其他目录按计划判断是否有实际组件变更。
+
+## 常规升级顺序
+
 本手册对应的发行版本为 `v0.1.0-rc.16`。升级前安排维护窗口，按恢复指南手动冷备。建议顺序如下。
 
 1. 在每份 Toolkit 目录中选择同一候选版。管理端先执行 `bin/plan`、`bin/up`，检查认证和门户。

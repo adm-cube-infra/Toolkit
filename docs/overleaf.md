@@ -90,6 +90,8 @@ bin/doctor
 
 默认启用 HTTP/2。普通上传的请求体上限是 100 MiB，Git 为 256 MiB。连接上游最多等待 60 秒，代理读写和向客户端发送数据的相邻两次操作最多间隔 900 秒。内部快照与账号关联接口分别保留 16 MiB 和 64 KiB 限制。应用本身及前置代理还可能有更小的限制。
 
+站点默认使用简体中文（`zh-CN`）。要使用其他语言，在 `data/ayakaleaf-toolkit/config/variables.env` 中显式设置 `OVERLEAF_SITE_LANGUAGE`，再执行 `bin/up`。迁入时保留原站点显式设置的语言。
+
 导航栏默认从同一站点的 `/logo` 加载随包提供的 PNG。自定义图片请放到 `data/ayakaleaf-toolkit/config/logo.png`，大小不超过 4 MiB，不能使用软链接。外层执行 `bin/plan`、`bin/up` 后，Nginx 只提供该实例的图片副本，不开放配置目录。删除自定义文件再执行 `bin/up` 可恢复内置图片。若 `variables.env` 已指定其他图片地址，保留该设置，使用本站图片时可改为 `OVERLEAF_HEADER_IMAGE_URL=/logo`。
 
 需要 HTTP/3 时，在外层 `config.yaml` 顶层加上 `http3: true`，确认 Nginx 支持 HTTP/3 且 UDP 443 可达，然后运行 `bin/up`。默认关闭，关闭时设为 `false` 或移除该字段后重新执行 `bin/up`。TCP 443 和 HTTP/2 保持可用。使用支持对应协议的 curl 从客户端核对直连站点。

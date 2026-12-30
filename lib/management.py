@@ -144,6 +144,7 @@ def configs(ctx):
                 c["instances"].update(
                     management=ctx.instance, portal=ids.get("portal", "")
                 )
+                c["footer_text"] = cfg.get("footer_text", "")
                 c["portal"].update(cfg["portal"], dsn=f"dbname=cube_portal port={PORT} host=/var/lib/cube-portal-socket")
                 c["smtp"] = cfg["smtp"]
                 c["cloudflare"].update(cfg.get("cloudflare", {}))
@@ -636,12 +637,14 @@ def configure_compose(ctx, name):
     labels = {LABEL: ctx.instance}
     cfg["networks"] = {"default": {"labels": labels}}
     for service, svc in cfg["services"].items():
+        svc.setdefault("environment", {})["TZ"] = "Asia/Shanghai"
         svc["container_name"] = sso_name(ctx, service)
         svc["labels"] = labels
         svc["logging"] = logging_config()
     if name == "auth":
         del cfg["volumes"]
         db = cfg["services"]["postgresql"]
+        db["command"] = ["postgres", "-c", "timezone=Asia/Shanghai", "-c", "log_timezone=Asia/Shanghai"]
         db["volumes"] = ["./database:/var/lib/postgresql"]
         # During initdb the temporary server accepts socket clients before
         # creation of POSTGRES_DB. Only the final server listens on loopback.
@@ -847,12 +850,54 @@ def identity(ctx, init=False):
     require(ids == ctx.state["core_ids"], "管理实例、数据库和安装密钥不匹配")
 
 
+def auth_bridge():
+    networks = json.loads(run("docker", "network", "inspect", "auth_default",
+                              "--format", "{{json .IPAM.Config}}"))
+    for entry in networks:
+        subnet = ipaddress.ip_network(entry["Subnet"])
+        if subnet.version == 4 and entry.get("Gateway"):
+            gateway = ipaddress.ip_address(entry["Gateway"])
+            require(gateway in subnet and subnet.prefixlen >= 8, "认证容器网关异常")
+            return str(gateway), str(subnet)
+    raise RuntimeError("隔离收件箱需要认证容器 IPv4 网关")
+
+
+def install_inbox(ctx, undo=None, *, restored=False):
+    if ctx.config["smtp"]["mode"] != "sink":
+        return
+    gateway, subnet = auth_bridge()
+    script = Path("/usr/local/lib/cube-inbox.py")
+    unit = SYSTEMD / "cube-inbox.service"
+    if restored:
+        # Offline restore uses the archived script and unit, even when Docker
+        # chooses a different subnet on the replacement host.
+        content = re.sub(r"(?m)^Environment=CUBE_INBOX_BRIDGE=.*$",
+                         f"Environment=CUBE_INBOX_BRIDGE={gateway}", unit.read_text())
+        content = re.sub(r"(?m)^IPAddressAllow=[0-9./]+$", f"IPAddressAllow={subnet}", content)
+        write(unit, content, 0o644)
+        run("systemctl", "daemon-reload")
+        return
+    src = ctx.source("Portal") / "lab"
+    if undo:
+        undo.keep(script)
+        undo.keep(unit)
+    write(script, (src / "inbox.py").read_text(), 0o644)
+    # Keep the receiver off the LAN, including after a blank-host restore.
+    content = (src / unit.name).read_text()
+    content = content.replace("[Unit]", "[Unit]\nAfter=docker.service")
+    content = content.replace("[Service]", f"[Service]\nEnvironment=CUBE_INBOX_BRIDGE={gateway}\nIPAddressAllow={subnet}")
+    write(unit, content, 0o644)
+    run("systemctl", "daemon-reload")
+
+
+def password_recovery(ctx):
+    args = [auth_bridge()[0]] if ctx.config["smtp"]["mode"] == "sink" else []
+    run("python3", LAB / "cube-sso/bootstrap/recovery.py", LAB / "guard/smtp", *args)
+
+
 def portal(ctx):
     if ctx.config["smtp"]["mode"] == "sink":
-        src = ctx.source("Portal") / "lab"
-        run("install", "-m644", src / "inbox.py", "/usr/local/lib/cube-inbox.py")
-        run("install", "-m644", src / "cube-inbox.service", "/etc/systemd/system/")
-        run("systemctl", "daemon-reload")
+        install_inbox(ctx)
         run("systemctl", "enable", "--now", "cube-inbox.service")
     shutil.copyfile(TEMPLATES / "internal.template", LAB / "internal.template")
     write(
@@ -1076,6 +1121,7 @@ def up(ctx):
     )
     step(ctx, "postgres", lambda: database(ctx))
     step(ctx, "portal", lambda: portal(ctx))
+    step(ctx, "password-recovery", lambda: password_recovery(ctx))
     step(ctx, "ssh", lambda: install_ssh(ctx))
     step(ctx, "join", lambda: join_package(ctx))
     if ctx.config["bmc"]["enabled"]:
@@ -1227,6 +1273,8 @@ def start(ctx):
         LAB / "cube-sso/wait_ready.py",
         env={"AUTHENTIK_WEB__BASE_URL": "https://" + site_env(ctx.config)["ID"]},
     )
+    if recovering:
+        password_recovery(ctx)
     identity(ctx)
     compose("ldap", LAB / "ldap", "up", "-d")
     if ctx.config["bmc"]["enabled"]:

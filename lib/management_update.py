@@ -123,7 +123,7 @@ def linked_files(root):
     for p in (sso/"brand/assets").iterdir():
         if p.is_file():
             yield p, LOCAL/"share/cube-brand"/p.name
-    for name in ("flow.html", "user.html"):
+    for name in ("flow.html", "user.html", "admin.html"):
         yield sso/"brand"/name, LAB/"auth/custom-templates/if"/name
 
 
@@ -274,6 +274,7 @@ def apply(ctx, previous):
         if conversion:
             conversion.restore()
         migrate(ctx)
+        m.install_inbox(ctx, undo)
         stamp(ctx)
         m.reload_nginx()
         started = True
@@ -282,6 +283,7 @@ def apply(ctx, previous):
             run('systemctl', 'restart', 'sssd')
         m.join_package(ctx)
         m.verify(ctx)
+        m.password_recovery(ctx)
     except BaseException as error:
         try:
             if started:
@@ -326,7 +328,7 @@ def local_config_only(ctx, previous):
     changed = {k for k in ctx.target if previous.get(k) != ctx.target[k]}
     fields = {k for k in ctx.config.keys() | ctx.previous_config.keys()
               if ctx.config.get(k) != ctx.previous_config.get(k)}
-    return (changed <= {"config", "files"} and fields <= {"smtp", "tls", "client_cache"}
+    return (changed <= {"config", "files"} and fields <= {"smtp", "tls", "client_cache", "footer_text"}
             and not any(k.startswith("cloudflare.") for k in ctx.target["files"]))
 
 
@@ -340,6 +342,8 @@ def reconfigure(ctx, previous):
         previous["files"].get("tls."+k) != ctx.target["files"].get("tls."+k)
         for k in ("certificate", "private_key")))
     try:
+        if ctx.config.get("footer_text", "") != ctx.previous_config.get("footer_text", ""):
+            undo.copy(root/"cube-portal/policy/index.html", LOCAL/"share/cube-sessions/index.html", 0o644)
         if smtp:
             for path in (LAB/"guard/smtp", LAB/"cube-portal/credentials/smtp"):
                 undo.copy(root/"cube-portal/credentials/smtp", path, 0o600)
@@ -348,6 +352,8 @@ def reconfigure(ctx, previous):
             tls_paths(ctx, undo)
             m.reload_nginx()
         m.health(ctx)
+        if smtp:
+            m.password_recovery(ctx)
         ctx.state["management_config"] = m.config_id(ctx)
     except BaseException:
         undo.restore()

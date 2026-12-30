@@ -8,7 +8,7 @@
 
 Overleaf 使用锁定的 [Ayakaleaf-toolkit](https://github.com/adm-cube-infra/Ayakaleaf-toolkit)，内层目录为 `data/ayakaleaf-toolkit/`。从原平铺布局升级时，先在**旧版本**执行 `bin/backup`、`bin/stop`，再切换外层版本。详见[内层配置、Logo 和 HTTP/3](overleaf.md#overleaf-的内层-toolkit)。
 
-本手册对应的发行版本为 `v0.1.0-rc.15`。升级前安排维护窗口，按恢复指南手动冷备。建议顺序如下。
+本手册对应的发行版本为 `v0.1.0-rc.16`。升级前安排维护窗口，按恢复指南手动冷备。建议顺序如下。
 
 1. 在每份 Toolkit 目录中选择同一候选版。管理端先执行 `bin/plan`、`bin/up`，检查认证和门户。
 2. 在 Usage 所在主机运行 `bin/plan` 和 `bin/up` 完成数据库迁移，检查历史报表和节点来源。旧采集器可以继续写入旧格式。请勿先启用新版采集器。
@@ -23,7 +23,7 @@ Overleaf 使用锁定的 [Ayakaleaf-toolkit](https://github.com/adm-cube-infra/A
 
 ```bash
 bin/version
-bin/select-version v0.1.0-rc.15
+bin/select-version v0.1.0-rc.16
 ```
 
 也可把参数换成 `latest` 选择最新版本（含候选版），或用 `stable` 仅选择正式版。没有匹配标签就停止。版本按主、次、补丁和候选序号的数值排序，同号正式版优先。建议先在管理机确定完整标签，再在其他实例选择相同标签。
@@ -64,12 +64,15 @@ bin/status
 - [计算节点与接入包](compute.md#在役更新)
 - [业务实例与镜像回滚](web.md#在原目录更新版本)
 
-### 已安装首版 RC15 的目录
+## RC16 管理端复核
 
-RC15 以同名签名标签重发。仅当本地 `git rev-parse refs/tags/v0.1.0-rc.15` 仍为首版标签对象 `4fa220d4aac90254d49da7d4e4ccc7c5eeb92ab5` 时，在各 Toolkit 目录执行以下命令，再按上文检查计划并升级。首次部署可以直接选版。
+管理端升级会增加登录来源与版本字段，并更新网页模板和邮件找回流程。历史会话缺少的设备信息不会补填。先检查 SMTP 和现有找回流程，已有自建找回流程的站点需先人工核对。
+
+首次安装会配置同页登录。由旧版升级时，请在维护窗口核对登录页面。若仍分两步，先确认原引导令牌有效、默认登录流程没有自定义绑定。由管理机 root 执行以下命令应用品牌和登录设置。脚本可能重启认证服务，保留本地管理终端。
 
 ```bash
-git update-ref -d refs/tags/v0.1.0-rc.15 4fa220d4aac90254d49da7d4e4ccc7c5eeb92ab5
-bin/select-version v0.1.0-rc.15
-bin/plan
+cd /root/lab
+( set -a; . ./site; . ./auth/.env; set +a; python3 cube-sso/bootstrap/brand.py )
 ```
+
+原引导令牌已撤销或流程已定制时，保留现状，在 authentik 管理后台核对识别阶段的密码阶段绑定。按[管理端登录核对](management.md#登录与找回密码)检查验证方式和邮件找回，再恢复对外访问。

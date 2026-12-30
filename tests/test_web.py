@@ -110,6 +110,10 @@ class WebTests(unittest.TestCase):
         compose = yaml.safe_load((app / "compose.yaml").read_text())
         services = compose["services"]
         db = services["db"]
+        for entry in services.values():
+            self.assertEqual(entry["environment"]["TZ"], "Asia/Shanghai")
+        self.assertIn("--default-time-zone=+08:00", db["command"])
+        self.assertIn("time_zone=%27%2B00%3A00%27", (app / "mysql-dsn").read_text())
         self.assertNotIn("ports", db)
         self.assertEqual(db["image"], web.db_images.image(c, "mysql"))
         self.assertIn(f"{c.data}/mysql:/var/lib/mysql", db["volumes"])
@@ -187,8 +191,11 @@ class WebTests(unittest.TestCase):
                 self.assertEqual(data["sharelatex"]["environment"]["EXTERNAL_AUTH"], "oidc")
                 self.assertEqual(data["redis"]["command"][-2:], ["--appendonly", "yes"])
                 self.assertIn("SIBLING_CONTAINERS_ENABLED=false", (folder / "overleaf.rc").read_text())
+                self.assertEqual(data["sharelatex"]["environment"]["OVERLEAF_SITE_LANGUAGE"], "zh-CN")
+                (folder / "variables.env").write_text("OVERLEAF_APP_NAME=Test\nOVERLEAF_SITE_LANGUAGE=en\n")
                 self.ctx.config["sandboxed_compiles"] = True
                 web.render_app(self.ctx, self.info, self.d)
+                self.assertNotIn("OVERLEAF_SITE_LANGUAGE", yaml.safe_load(spec.read_text())["services"]["sharelatex"]["environment"])
                 self.assertIn("SIBLING_CONTAINERS_ENABLED=true", (folder / "overleaf.rc").read_text())
                 self.assertNotIn("ports", data["mongo"])
                 self.assertNotIn("ports", data["redis"])

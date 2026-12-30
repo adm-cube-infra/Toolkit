@@ -247,6 +247,9 @@ def recover(ctx, old_root, system):
     # blank host; do not serve the old address-based allowlist even briefly.
     for name, folder in m.projects(ctx):
         m.compose(name, folder, "create")
+    if ctx.config["smtp"]["mode"] == "sink":
+        m.install_inbox(ctx, restored=True)
+        state["managed_units"]["cube-inbox.service"] = m.digest(m.SYSTEMD / "cube-inbox.service")
     internal = m.template("internal", dict(m.site_env(ctx.config), LDAP=m.ldap_net()))
     write(m.NGINX / "internal.conf", internal, 0o644)
     write(m.LAB / "guard/internal.conf", internal)

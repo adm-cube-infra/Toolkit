@@ -109,3 +109,9 @@ docker compose -p cube-bmc-radius ps -a
 ## 组件参考
 
 [SSO 手册](https://github.com/adm-cube-infra/SSO/blob/main/Deploy.md) · [Portal 手册](https://github.com/adm-cube-infra/Portal/blob/main/Deploy.md)
+
+## 登录与找回密码
+
+新装和升级均要在 authentik 原生后台按 [SSO 的验证方式设置](https://github.com/adm-cube-infra/SSO/blob/main/Deploy.md#禁止用户注册一次性恢复码) 手动关闭新增恢复码。先核查既有用户的验证方式。普通用户和超级管理员的注册菜单均应仅提供动态验证码和通行密钥。
+
+用测试账号检查同页登录、邮箱收信和找回密码。已绑定第二因素的账号仍应要求验证。重置后在另一浏览器检查原网页会话已失效，并确认原 SSH 任务继续运行。隔离测试收件箱的配置见 [SMTP 设置](configuration.md)。

@@ -1,3 +1,5 @@
+# 右下角的自定义文字，留空只显示时钟。
+footer_text: ""
 version: 1
 kind: management
 instance: INSTANCE_UUID

@@ -71,13 +71,13 @@ def config(ctx):
     script = (
         'if [ ! -f "$$PGDATA/PG_VERSION" ]; then '
         'initdb -D "$$PGDATA" --auth-local=peer --auth-host=reject --encoding=UTF8 --locale=C.UTF-8; fi; '
-        'exec postgres -D "$$PGDATA" -c listen_addresses= '
+        'exec postgres -D "$$PGDATA" -c listen_addresses= -c timezone=Asia/Shanghai -c log_timezone=Asia/Shanghai '
         f'-c unix_socket_directories=/var/run/postgresql -p {m.PORT}'
     )
     db = dict(
         image=db_images.image(ctx, "postgres"),
         user=f"{owner.pw_uid}:{owner.pw_gid}",
-        environment={"PGDATA": f"{DATA}/{SUFFIX}"},
+        environment={"TZ": "Asia/Shanghai", "PGDATA": f"{DATA}/{SUFFIX}"},
         network_mode="none",
         entrypoint=["/bin/bash", "-eu", "-c", script],
         container_name=m.sso_name(ctx, "portal-pg"),

@@ -4,6 +4,17 @@
 
 使用 Debian 13 AMD64 或 ARM64，在目标机以 root 执行。确认已准备编辑器，文中 `editor` 可替换为本机已有的编辑器。以下示例使用管理机 M、独立业务机 W 和两台计算节点 C1、C2。也可以让业务与管理端同机，每个实例使用自己的目录。管理端与节点不要混装在同一操作系统。
 
+## 时区
+
+管理机、业务机和计算节点统一使用中国标准时间（UTC+8）。安装前在每台主机确认已安装 `tzdata`，并执行以下命令。
+
+```bash
+timedatectl set-timezone Asia/Shanghai
+date '+%F %T %Z %z'
+```
+
+应显示 `CST +0800`。Toolkit 生成的容器配置使用 `Asia/Shanghai`。PostgreSQL 的默认会话和日志时区也使用该区域，MySQL 默认使用 `+08:00`。应用内部以 UTC 读写的时间和 Unix 时间戳保持原有语义，无需迁移历史数据。
+
 ## 先确定入口
 
 | 机器 | 首装前准备 | 完成标志 |
@@ -31,7 +42,7 @@ apt-get update
 apt-get install -y git gpgv ca-certificates python3 python3-yaml openssl openssh-server
 git clone https://github.com/adm-cube-infra/Toolkit.git "$dir"
 cd "$dir"
-bin/select-version v0.1.0-rc.15
+bin/select-version v0.1.0-rc.16
 bin/version
 ```
 

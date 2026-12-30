@@ -47,6 +47,9 @@ class ManagementTest(unittest.TestCase):
               patch.object(pg.os, "chown")):
             pg.config(self.ctx)
             db = yaml.safe_load((pg.folder(self.ctx)/"compose.yaml").read_text())["services"]["portal-pg"]
+            self.assertEqual(db["environment"]["TZ"], "Asia/Shanghai")
+            self.assertIn("-c timezone=Asia/Shanghai", db["entrypoint"][-1])
+            self.assertIn("-c log_timezone=Asia/Shanghai", db["entrypoint"][-1])
             self.assertEqual(db["network_mode"], "none")
             self.assertNotIn("ports", db)
             self.assertIn(f"{pg.portal(self.ctx)}:/var/lib/postgresql", db["volumes"])

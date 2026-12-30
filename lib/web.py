@@ -472,7 +472,7 @@ def render_app(ctx, info, d):
         )
         secret(app / "mysql-root", 0o444)
         password = secret(app / "mysql-user", 0o444)
-        put(app / "mysql-dsn", f"cube_ai:{password}@tcp(db:3306)/cube_ai?charset=utf8mb4&parseTime=true&loc=UTC")
+        put(app / "mysql-dsn", f"cube_ai:{password}@tcp(db:3306)/cube_ai?charset=utf8mb4&parseTime=true&loc=UTC&time_zone=%27%2B00%3A00%27")
         put(app / "mysql-binding", f"mysql+pymysql://cube_ai:{password}@db:3306/cube_ai?charset=utf8mb4")
         services["db"] = service(
             db_images.image(ctx, "mysql"),
@@ -480,8 +480,8 @@ def render_app(ctx, info, d):
              "./mysql-user:/run/mysql-user:ro"],
             environment=dict(MYSQL_ROOT_PASSWORD_FILE="/run/mysql-root", MYSQL_ROOT_HOST="localhost",
                              MYSQL_USER="cube_ai", MYSQL_PASSWORD_FILE="/run/mysql-user", MYSQL_DATABASE="cube_ai",
-                             TZ="UTC"),
-            command=["--default-time-zone=+00:00", "--character-set-server=utf8mb4",
+                             TZ="Asia/Shanghai"),
+            command=["--default-time-zone=+08:00", "--character-set-server=utf8mb4",
                      "--collation-server=utf8mb4_bin", "--mysqlx=OFF", "--binlog-expire-logs-seconds=604800",
                      "--max-binlog-size=67108864"],
             healthcheck=dict(test=["CMD-SHELL", "mysqladmin ping --protocol=tcp -h 127.0.0.1 --silent"],
@@ -604,6 +604,8 @@ def render_app(ctx, info, d):
             env.pop("OVERLEAF_INVITE_TOKEN_SECRET")
         if not re.search(r"(?m)^[ \t]*(?:export[ \t]+)?OVERLEAF_HEADER_IMAGE_URL[ \t]*=", local_env):
             env["OVERLEAF_HEADER_IMAGE_URL"] = "/logo"
+        if not re.search(r"(?m)^[ \t]*(?:export[ \t]+)?OVERLEAF_SITE_LANGUAGE[ \t]*=", local_env):
+            env["OVERLEAF_SITE_LANGUAGE"] = "zh-CN"
         # Base mounts, ports, Git Bridge and optional sandbox wiring come from
         # the pinned native Toolkit. Keep Cube settings above user env_file.
         services["sharelatex"] = dict(
@@ -613,8 +615,10 @@ def render_app(ctx, info, d):
         )
         services["git-bridge"] = dict(
             image=refs["git-bridge"],
+            # The slim JVM image does not ship system zoneinfo.
+            volumes=["/usr/share/zoneinfo/Asia/Shanghai:/usr/share/zoneinfo/Asia/Shanghai:ro"],
             environment={"GIT_BRIDGE_USER_PASSWORD_ENABLED": "false",
-                         "GIT_BRIDGE_JVM_ARGS": "-Xms32m -Xmx384m -XX:+ExitOnOutOfMemoryError"},
+                         "GIT_BRIDGE_JVM_ARGS": "-Duser.timezone=Asia/Shanghai -Xms32m -Xmx384m -XX:+ExitOnOutOfMemoryError"},
         )
         for entry in services.values():
             entry["restart"] = "unless-stopped"
@@ -626,6 +630,10 @@ def render_app(ctx, info, d):
 def write_compose(ctx, services):
     for key, entry in services.items():
         entry["labels"] = {"org.cube.instance": ctx.instance, "org.cube.owner": ctx.state["owner"]}
+        entry.setdefault("environment", {})["TZ"] = "Asia/Shanghai"
+        if key == "db" and "command" in entry:
+            entry["command"] = ["--default-time-zone=+08:00" if arg.startswith("--default-time-zone=")
+                                else arg for arg in entry["command"]]
         entry["container_name"] = container(ctx, key)
         entry["logging"] = logging_config()
     data = dict(
@@ -648,6 +656,7 @@ def render_usage(ctx, info, d):
     unified = ctx.data / "unified"
     config = yaml.safe_load((src / "config.example.yaml").read_text())
     config["site"] = {k: info[k] for k in config["site"]}
+    config["footer_text"] = ctx.config.get("footer_text", "")
     config["web"].update(
         project=name(ctx),
         host=d["CUBE_INTERNAL_HOST"],

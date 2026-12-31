@@ -10,23 +10,24 @@ Overleaf 使用锁定的 [Ayakaleaf-toolkit](https://github.com/adm-cube-infra/A
 
 ## RC16 同名重发
 
-重发版锁摘要前缀为 `ba3444faa9d8`，BMC 源码为 [27d6be9](https://github.com/adm-cube-infra/BMC/commit/27d6be934e10ff66280ad645147118d11efa4c66)。本次修复按域名登记 BMC 后目录同步失败的问题。业务镜像和数据库版本不变。新克隆直接按下文选版。
+当前锁摘要前缀为 `e0697d6a1d73`。本版保留 BMC 域名登记修复，更新 Portal 的接入测试，并同步八个组件的源码版本。AI、Usage、Ayakaleaf 的源码检出提交比镜像构建提交多一份部署文档更新。镜像校验使用 `images.lock` 内的实际构建提交。数据库和业务镜像摘要不变。
 
-已检出首版 RC16 的目录，先运行 `bin/version`。如果当前目标是 `0915ee6ad75f`，在该目录执行以下命令。只有标签对象与首版完全一致时才移除本地旧标签。已应用的版本记录在完成更新后才会变化。
+新克隆可直接选版。已检出 RC16 的目录先运行 `bin/version`。如果显示 `0915ee6ad75f` 或 `ba3444faa9d8`，在各自目录执行下方命令。命令仅移除匹配已知旧版签名对象的本地标签。当前在役版本在完成升级后才会变化。
 
 ```bash
 set -e
 ref=refs/tags/v0.1.0-rc.16
-old=6b0f09c7c3d0c4f06592c46dfdec2671520890ee
-if [ "$(git rev-parse --verify -q "$ref")" = "$old" ]; then
-    git update-ref -d "$ref" "$old"
-fi
+old=$(git rev-parse --verify -q "$ref" || true)
+case "$old" in
+    6b0f09c7c3d0c4f06592c46dfdec2671520890ee|1ac37a459281f544cd05c1ce4b9beb7751de7d86)
+        git update-ref -d "$ref" "$old" ;;
+esac
 bin/select-version v0.1.0-rc.16
 bin/version
 bin/plan
 ```
 
-核对目标锁摘要和更新计划，手动冷备后先在启用 BMC 的管理机执行 `bin/up`。若已有待生效策略，观察该版本的回执与 RADIUS 健康状态，再测设备登录和拒绝。无需重建 BMC 实例。其他目录按计划判断是否有实际组件变更。
+核对目标锁摘要和实际变更计划。源码锁变化可能触发组件重新部署，先手动冷备并安排维护窗口。从首版升级且存在 BMC 待生效策略时，先更新管理机，核对原版本回执和 RADIUS 健康状态。无需删除设备或更换密钥。
 
 ## 常规升级顺序
 

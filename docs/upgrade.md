@@ -8,30 +8,15 @@
 
 Overleaf 使用锁定的 [Ayakaleaf-toolkit](https://github.com/adm-cube-infra/Ayakaleaf-toolkit)，内层目录为 `data/ayakaleaf-toolkit/`。从原平铺布局升级时，先在**旧版本**执行 `bin/backup`、`bin/stop`，再切换外层版本。详见[内层配置、Logo 和 HTTP/3](overleaf.md#overleaf-的内层-toolkit)。
 
-## RC16 同名重发
+## 从 RC16 升级
 
-当前锁摘要前缀为 `e0697d6a1d73`。本版保留 BMC 域名登记修复，更新 Portal 的接入测试，并同步八个组件的源码版本。AI、Usage、Ayakaleaf 的源码检出提交比镜像构建提交多一份部署文档更新。镜像校验使用 `images.lock` 内的实际构建提交。数据库和业务镜像摘要不变。
+先手工冷备，保留现场密钥与旧版本目录。按下节顺序升级。升级不会自动更换在用证书或签名密钥。先更新全部验签端并验证登录，再按需从门户执行轮换。新门户生成的接入配置需要本版 Toolkit。
 
-新克隆可直接选版。已检出 RC16 的目录先运行 `bin/version`。如果显示 `0915ee6ad75f` 或 `ba3444faa9d8`，在各自目录执行下方命令。命令仅移除匹配已知旧版签名对象的本地标签。当前在役版本在完成升级后才会变化。
-
-```bash
-set -e
-ref=refs/tags/v0.1.0-rc.16
-old=$(git rev-parse --verify -q "$ref" || true)
-case "$old" in
-    6b0f09c7c3d0c4f06592c46dfdec2671520890ee|1ac37a459281f544cd05c1ce4b9beb7751de7d86)
-        git update-ref -d "$ref" "$old" ;;
-esac
-bin/select-version v0.1.0-rc.16
-bin/version
-bin/plan
-```
-
-核对目标锁摘要和实际变更计划。源码锁变化可能触发组件重新部署，先手动冷备并安排维护窗口。从首版升级且存在 BMC 待生效策略时，先更新管理机，核对原版本回执和 RADIUS 健康状态。无需删除设备或更换密钥。
+管理端首次部署成功后会从 config.yaml 清理 bootstrap。原有实例不要重新添加初始化段。调整后续签发算法时，在授权管理的证书管理中打开密码学策略。详见[配置参考](configuration.md)。
 
 ## 常规升级顺序
 
-本手册对应的发行版本为 `v0.1.0-rc.16`。升级前安排维护窗口，按恢复指南手动冷备。建议顺序如下。
+本手册对应的发行版本为 `v0.1.0-rc.17`。升级前安排维护窗口，按恢复指南手动冷备。建议顺序如下。
 
 1. 在每份 Toolkit 目录中选择同一候选版。管理端先执行 `bin/plan`、`bin/up`，检查认证和门户。
 2. 在 Usage 所在主机运行 `bin/plan` 和 `bin/up` 完成数据库迁移，检查历史报表和节点来源。旧采集器可以继续写入旧格式。请勿先启用新版采集器。
@@ -46,7 +31,7 @@ bin/plan
 
 ```bash
 bin/version
-bin/select-version v0.1.0-rc.16
+bin/select-version v0.1.0-rc.17
 ```
 
 也可把参数换成 `latest` 选择最新版本（含候选版），或用 `stable` 仅选择正式版。没有匹配标签就停止。版本按主、次、补丁和候选序号的数值排序，同号正式版优先。建议先在管理机确定完整标签，再在其他实例选择相同标签。
@@ -87,7 +72,7 @@ bin/status
 - [计算节点与接入包](compute.md#在役更新)
 - [业务实例与镜像回滚](web.md#在原目录更新版本)
 
-## RC16 管理端复核
+## 从更早版本升级时复核登录流程
 
 管理端升级会增加登录来源与版本字段，并更新网页模板和邮件找回流程。历史会话缺少的设备信息不会补填。先检查 SMTP 和现有找回流程，已有自建找回流程的站点需先人工核对。
 

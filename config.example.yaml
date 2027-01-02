@@ -15,7 +15,6 @@ site:
 portal:
   enrollment_network: 192.0.2.0/24
   recovery_user: root
-  admin_email: admin@example.org
 smtp:
   # 仅隔离测试可用 mode: sink，host: 127.0.0.1，port: 10259，user 和 password_file 留空。
   mode: starttls
@@ -24,8 +23,15 @@ smtp:
   sender: cube@example.org
   user: ""
   password_file: ""
-# 留空在线下载。离线目录须包含 cloudflared-linux-amd64 和 cloudflared-linux-arm64。
-client_cache: ""
+bootstrap:
+  admin_email: admin@example.org
+  # 留空在线下载。离线目录须包含 cloudflared-linux-amd64 和 cloudflared-linux-arm64。
+  client_cache: ""
+  # admin_password 可省略，默认随机生成。整个 bootstrap 在首次部署成功后移除。
+  # crypto:
+  #   backend: openssl
+  #   ca: {algorithm: EC, curve: secp384r1, digest: SHA384, validity_years: 20}
+  #   oidc: {algorithm: ES384, validity_years: 10}
 bmc:
   enabled: false
   port: 1812

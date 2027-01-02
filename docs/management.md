@@ -31,7 +31,7 @@ bin/status
 `bin/up` 包含检查及准备步骤。单独执行它们便于排查环境问题。`bin/check` 会读取锁定版本的源码并运行各仓库的配置检查。首次安装需要可用的 Debian 软件源、Git 源码和锁定容器镜像。使用管理员预置的离线源码时，在 `runtime/src/{SSO,Portal,Compute,BMC}` 分别放置对应 `versions.lock` 版本。没有 Git 元数据的目录须由管理员预先核对内容并创建 `runtime/offline` 空文件。未选择 BMC 可省略该源码。
 
 配置字段、离线客户端与隔离邮箱见[配置参考](configuration.md)。
-初始管理员为 `akadmin`。首次密码位于管理机 `/root/lab/auth/.env` 的 `AUTHENTIK_BOOTSTRAP_PASSWORD`。在受保护的管理员终端查看并按站点要求更换。该文件同时包含数据库凭据和引导令牌，请勿复制到工单、日志或版本库。
+首装成功后会从 config.yaml 移除一次性字段。authentik 自己的受保护环境文件仍保存初始凭据。初始管理员为 `akadmin`。首次密码位于管理机 `/root/lab/auth/.env` 的 `AUTHENTIK_BOOTSTRAP_PASSWORD`。在受保护的管理员终端查看并按站点要求更换。该文件同时包含数据库凭据和引导令牌，请勿复制到工单、日志或版本库。
 
 ## 验收与故障定位
 

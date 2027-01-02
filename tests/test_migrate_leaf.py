@@ -22,7 +22,7 @@ class OfflineMigration(unittest.TestCase):
         for name in ("images.lock", "versions.lock", "database.lock", "version"):
             (self.dst / name).write_bytes((main.ROOT / name).read_bytes())
         config = dict(version=1, kind="overleaf", instance=str(uuid.uuid4()),
-                      portal="https://portal.example.org", token="fixture")
+                      portal="https://portal.example.org", bootstrap={"token": "fixture"})
         (self.dst / "config.yaml").write_text(yaml.safe_dump(config))
         self.enterContext(patch.object(main, "ROOT", self.dst))
         self.enterContext(patch.object(leaf, "offline"))
@@ -93,6 +93,17 @@ SIBLING_CONTAINERS_ENABLED=false
     def test_sandbox_mismatch(self):
         with self.assertRaisesRegex(ValueError, "sandboxed_compiles"):
             leaf.standalone(self.src, {"sandboxed_compiles": True})
+
+    def test_changed_download_during_copy(self):
+        ctx = main.Context("migrate")
+        config = self.dst / "config.yaml"
+        updated = yaml.safe_load(config.read_text())
+        updated["bootstrap"]["token"] = "replacement"
+        config.write_text(yaml.safe_dump(updated))
+        with self.assertRaisesRegex(ValueError, "config.yaml 发生变化"):
+            leaf.migrate(ctx, self.src)
+        self.assertFalse((self.dst / "data").exists())
+        self.assertEqual(yaml.safe_load(config.read_text()), updated)
 
     def test_changed_source(self):
         with patch.object(leaf, "fingerprint", side_effect=[{}, {}, {"changed": True}]):

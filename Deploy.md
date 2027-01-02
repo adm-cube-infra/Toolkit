@@ -29,3 +29,7 @@ Web 服务共享[业务机准备和接入流程](docs/web.md)。同机多个应�
 - 对照门户记录各实例的目录、主机、UUID、版本和负责人。单独保管应急凭据、站点 HTTPS 私钥与备份。
 - 从普通用户和管理员两侧核对允许与拒绝结果。按[验收清单](https://github.com/adm-cube-infra/Docs/blob/main/validation/checklist.md)记录未测项目。公网入口需另行配置。
 - 平时用 [命令速查](docs/commands.md) 管理启停。更新前安排[冷备](docs/backup-restore.md)，按[升级指南](docs/upgrade.md)逐个操作。退役前先分清[停用、卸载与永久注销](docs/removal.md)。
+
+### 内部密钥升级
+
+新装管理端默认生成独立 P-384 密钥，首装可在 [bootstrap.crypto](docs/configuration.md) 调整。新装 Usage 在创建并核对数据库实例后，使用报表账号验证 MySQL TLS，再启动 Web。已初始化实例沿用原证书。迁移旧版时先部署支持 ES384 的门户和 Usage，同时核对全部 OIDC 客户端。随后在门户证书管理逐项轮换。根 CA 轮换会重启相关服务，应安排维护窗口。完成后用新浏览器会话登录各站，再验证计算节点和 RADIUS。

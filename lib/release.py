@@ -26,7 +26,7 @@ def pins(root):
 
 
 def config(ctx):
-    return {k: v for k, v in ctx.config.items() if k not in ("token", "client_cache")}
+    return {k: v for k, v in ctx.config.items() if k not in ("token", "client_cache", "bootstrap")}
 
 
 def target(ctx):

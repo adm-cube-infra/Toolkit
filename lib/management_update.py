@@ -28,7 +28,7 @@ def validate(ctx):
     for key in ("site", "bmc", "cloudflare"):
         require(old.get(key) == new.get(key), f"{key} 变化涉及站点或外部登记，需要专项迁移")
     for key in ("recovery_user", "admin_email"):
-        require(old["portal"][key] == new["portal"][key], f"{key} 只用于首装")
+        require(old["portal"].get(key) == new["portal"].get(key), f"{key} 只用于首装")
     require(old["smtp"]["mode"] == new["smtp"]["mode"], "更换收件服务类型需单独迁移")
     require(not ctx.state.get("maintenance_failed"), "上次更新未能自动恢复，请先核对冷备份")
     for key in ("token_file", "client_secret_file"):

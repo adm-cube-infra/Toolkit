@@ -117,6 +117,16 @@ def site_env(cfg):
     }
 
 
+def admin_email(ctx):
+    env = LAB / "auth/.env"
+    if ctx.state.get("core_ids") and env.is_file():
+        for line in env.read_text().splitlines():
+            if line.startswith("AUTHENTIK_BOOTSTRAP_EMAIL="):
+                return line.partition("=")[2]
+    initial = getattr(ctx, "initial", ctx.config.get("bootstrap", {}))
+    return initial.get("admin_email", ctx.config["portal"].get("admin_email", "admin@example.org"))
+
+
 def configs(ctx):
     cfg = ctx.config
     site = cfg["site"]
@@ -145,7 +155,7 @@ def configs(ctx):
                     management=ctx.instance, portal=ids.get("portal", "")
                 )
                 c["footer_text"] = cfg.get("footer_text", "")
-                c["portal"].update(cfg["portal"], dsn=f"dbname=cube_portal port={PORT} host=/var/lib/cube-portal-socket")
+                c["portal"].update(cfg["portal"], admin_email=admin_email(ctx), dsn=f"dbname=cube_portal port={PORT} host=/var/lib/cube-portal-socket")
                 c["smtp"] = cfg["smtp"]
                 c["cloudflare"].update(cfg.get("cloudflare", {}))
             else:
@@ -180,7 +190,7 @@ def check_environment(ctx):
     for key, fields in {
         "site": "management_ip internal_domain external_domain transport host_suffix",
         "tls": "certificate private_key",
-        "portal": "enrollment_network recovery_user admin_email",
+        "portal": "enrollment_network recovery_user" + (" admin_email" if "admin_email" in cfg.get("portal", {}) else ""),
         "bmc": "enabled port",
         "smtp": "mode host port sender user password_file",
     }.items():
@@ -252,6 +262,9 @@ def check_environment(ctx):
 def check(ctx):
     check_environment(ctx)
     if not ctx.state.get("management_ready"):
+        if getattr(ctx, "initial", {}).get("crypto") is not None:
+            run("python3", ctx.source("SSO") / "bootstrap/crypto_profiles.py",
+                data=json.dumps(ctx.initial["crypto"]))
         render(ctx)
     if ctx.state.get("management_ready"):
         from management_update import validate
@@ -658,7 +671,7 @@ def configure_compose(ctx, name):
             values = (LAB / "cube-sso/.env").read_text()
             values += (
                 "AUTHENTIK_BOOTSTRAP_EMAIL="
-                + ctx.config["portal"]["admin_email"]
+                + admin_email(ctx)
                 + "\n"
             )
             for k in (
@@ -667,7 +680,9 @@ def configure_compose(ctx, name):
                 "AUTHENTIK_BOOTSTRAP_PASSWORD",
                 "AUTHENTIK_BOOTSTRAP_TOKEN",
             ):
-                values += k + "=" + secrets.token_hex(32) + "\n"
+                initial = getattr(ctx, "initial", {})
+                value = initial.get("admin_password") if k == "AUTHENTIK_BOOTSTRAP_PASSWORD" else None
+                values += k + "=" + (value or secrets.token_hex(32)) + "\n"
             write(env, values)
         for d in ("blueprints", "custom-templates", "data", "certs"):
             directory = LAB / "auth" / d
@@ -713,6 +728,8 @@ def sso(ctx):
 
 def bootstrap(ctx, script, *args):
     env = site_env(ctx.config)
+    if script.endswith("/pki.py"):
+        env["CUBE_INITIAL_CRYPTO"] = json.dumps(ctx.initial.get("crypto", {}))
     for line in (LAB / "auth/.env").read_text().splitlines():
         key, value = line.split("=", 1)
         env[key] = shlex.split(value)[0]
@@ -837,6 +854,12 @@ def database(ctx):
     identity(ctx, init=True)
     from management_update import migrate
     migrate(ctx)
+    # Only first install can seed the policy. No later up or retry can reset it.
+    policy = run("python3", LAB / "cube-sso/bootstrap/crypto_profiles.py",
+                 data=json.dumps(ctx.initial.get("crypto", {})))
+    require(re.fullmatch(r'[a-zA-Z0-9{}":, _.-]+', policy), "签发策略格式无效")
+    run(*cmd, "-f", "-", cwd="/", data="INSERT INTO crypto_policy(id,settings) VALUES(1,'"
+        + policy + "'::jsonb) ON CONFLICT DO NOTHING;")
 
 
 def identity(ctx, init=False):

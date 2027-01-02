@@ -304,7 +304,7 @@ def migrate(ctx, source, *, check=False):
         offline(source)
         logo(staged, ctx.root)
         ctx.verify()
-        if ctx.config != yaml.safe_load(ctx.file.read_text()):
+        if ctx.original != yaml.safe_load(ctx.file.read_text()):
             raise ValueError("迁移过程中 config.yaml 发生变化")
         ctx.register(staged, migration_digest(expected))
     print("已核对并复制旧站。保持旧站离线，确认域名和 Nginx 后运行 bin/up。")

@@ -1315,6 +1315,10 @@ def launch_usage(ctx, *, recreate=False):
     env = {**machine_env(), "ADM_ETC": str(ctx.data / "unified"), "CUBE_INSTANCE_UUID": ctx.instance}
     for cmd in (["bootstrap_db.py"], ["cluster_schema.py"], ["topology.py", "sync"]):
         run("python3", "scripts/" + cmd[0], *cmd[1:], cwd=cluster, env=env)
+    if not ctx.state["web"].get("initialized"):
+        registration = json.loads((ctx.data / "app/registration.json").read_text())
+        run("python3", "-I", manifest(ctx)[0] / "mysql_tls.py", cluster, ctx.instance,
+            input=json.dumps(registration.get("mysql_profiles", {})))
     flags = ["--force-recreate"] if recreate else []
     compose(ctx, "up", "-d", "--wait", "--no-build", "--pull", "never", *flags, "web")
     recovery = ctx.data / "app/recovery"
